@@ -74,7 +74,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
     def home():return FileResponse(STATIC/'index.html')
     @app.get('/assets/{name}')
     def assets(name:str):
-        if name not in ('app.js','style.css'):raise HTTPException(404)
+        if name not in ('app.js','style.css','archive.js'):raise HTTPException(404)
         return FileResponse(STATIC/name)
     @app.get('/api/status')
     def status(req:Request):
@@ -270,6 +270,8 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
                 c.execute('INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,NULL)',(sha,b.model,json.dumps(cat.align_boxes(c,boxes),ensure_ascii=False),'[]',time.time()))
                 c.execute("UPDATE jobs SET state='done',lease=NULL,error=NULL WHERE photo=?",(sha,))
         return {'ok':True}
+    from archive_routes import install_archive_routes
+    install_archive_routes(app,cat,require)
     app.state.catalog=cat;return app
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--data',default='data');ap.add_argument('--host',default='127.0.0.1');ap.add_argument('--port',type=int,default=8765);ap.add_argument('--ssl-certfile');ap.add_argument('--ssl-keyfile');ap.add_argument('--allow-host',action='append',default=[],help='LAN URLs allowed Host name or IP, no wildcard');args=ap.parse_args()

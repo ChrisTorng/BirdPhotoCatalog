@@ -31,6 +31,8 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(self.client.get('/api/photos?location=L2',headers=OW).json()['items']),0)
         self.cat.import_ebird(EB)
         with self.cat.connect() as c:self.assertEqual(c.execute('SELECT count(*) FROM observations').fetchone()[0],2)
+    def test_single_checklist_outside_time(self):
+        self.cat.import_ebird(EB.replace(b'08:00,60',b'06:00,60').split(b'S2,')[0]);self.assertIsNone(self.cat.detail(self.sha)['context']['checklist'])
     def test_bilingual_taxonomy(self):
         self.cat.import_taxonomy(TAX)
         zh=TAX.decode().replace('Great Egret','大白鷺').encode()
@@ -74,7 +76,7 @@ class CatalogTests(unittest.TestCase):
         self.cat.import_ebird(EB);self.cat.import_taxonomy(TAX)
         r=self.client.put('/api/folder-context',headers=OW,json={'root':self.rid,'folder':'20260701','species':['comkin1'],'location_id':'L2'})
         self.assertEqual(r.status_code,200,r.text)
-        ctx=self.cat.detail(self.sha)['context'];self.assertEqual(ctx['basis'],'folder');self.assertEqual(ctx['candidates'][0]['code'],'comkin1');self.assertEqual(ctx['checklist']['id'],'S2')
+        ctx=self.cat.detail(self.sha)['context'];self.assertEqual(ctx['basis'],'folder');self.assertEqual(ctx['candidates'][0]['code'],'comkin1');self.assertIsNone(ctx['checklist'])
     def test_exif_orientation(self):
         im=Image.new('RGB',(100,200),'blue');ex=im.getexif();ex[274]=6;p=self.p/'oriented.jpg';im.save(p,exif=ex);self.cat.scan(self.rid)
         d=self.cat.detail(digest(p));self.assertEqual((d['width'],d['height']),(200,100))

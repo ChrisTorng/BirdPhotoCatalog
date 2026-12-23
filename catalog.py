@@ -36,7 +36,7 @@ def date_from_folder(path):
     return None
 def metadata(path):
     with Image.open(path) as im:
-        e=im.getexif(); raw=e.get(36867) or e.get(306)
+        e=im.getexif(); raw=e.get(36867)
         if not raw:
             try:raw=e.get_ifd(34665).get(36867)
             except (ValueError,KeyError,AttributeError):pass
@@ -251,20 +251,28 @@ class Catalog:
                 locs={a['location_id'] for a in aliases if a['alias'] in parts}
                 if len(locs)==1:location=next(iter(locs))
         if p['captured'] and p['date_source']!='file date':
-            matches=[dict(r) for r in c.execute('SELECT * FROM checklists WHERE date=? ORDER BY time,id',(p['captured'][:10],))]
+            day=p['captured'][:10]
+            prev=(datetime.fromisoformat(day)-timedelta(days=1)).date().isoformat()
+            matches=[dict(r) for r in c.execute('SELECT * FROM checklists WHERE date IN (?,?) ORDER BY time,id',(prev,day))]
         if location:matches=[m for m in matches if m['location_id']==location]
         if p['checklist']:
             selected=c.execute('SELECT * FROM checklists WHERE id=?',(p['checklist'],)).fetchone()
             selected=dict(selected) if selected else None
         else:
-            selected=matches[0] if len(matches)==1 else None
-            if len(matches)>1 and p['date_source']=='EXIF':
-                dt=datetime.fromisoformat(p['captured']);inside=[]
+            # A single checklist on the same day is NOT enough: check actual interval.
+            selected=None
+            if p['captured'] and p['date_source']=='EXIF':
+                when=datetime.fromisoformat(p['captured']);inside=[];incomplete=[]
                 for m in matches:
-                    if m['time'] and m['duration'] is not None:
-                        start=datetime.fromisoformat(m['date']+' '+m['time'])
-                        if start<=dt<=start+timedelta(minutes=m['duration']):inside.append(m)
-                if len(inside)==1:selected=inside[0]
+                    try:
+                        start=datetime.fromisoformat(m['date']+' '+m['time']) if m['time'] else None
+                        duration=m['duration']
+                        if start is not None and duration is not None and duration>0:
+                            if start<=when<=start+timedelta(minutes=duration):inside.append(m)
+                        elif m['date']==when.date().isoformat() and (not start or start<=when):incomplete.append(m)
+                    except (ValueError,TypeError):
+                        if m['date']==when.date().isoformat():incomplete.append(m)
+                if len(inside)==1 and not incomplete:selected=inside[0]
         candidates=[]
         if explicit:
             for code in explicit:
@@ -292,6 +300,14 @@ class Catalog:
             if owner:
                 data['paths']=[dict(f) for f in c.execute('SELECT root,path,available FROM files WHERE photo=?',(sha,))]
                 data['context']=self.context(c,sha)
+                data['archive_links']=[]
+                if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_file_links'").fetchone():
+                    for a in c.execute('SELECT a.* FROM archive_file_links a JOIN files f ON a.root=f.root AND a.path=f.path AND a.photo=f.photo WHERE f.available=1 AND a.photo=?',(sha,)):
+                        ids=json.loads(a['checklist_ids']);checks=[]
+                        for cid in ids:
+                            r=c.execute('SELECT * FROM archive_checklists WHERE id=?',(cid,)).fetchone()
+                            if r:checks.append(dict(r))
+                        data['archive_links'].append({'path':a['path'],'status':a['status'],'checklists':checks})
                 data['job']=dict(j) if (j:=c.execute('SELECT state,attempts,error FROM jobs WHERE photo=?',(sha,)).fetchone()) else None
             else:
                 data={k:data[k] for k in ('id','captured','width','height','boxes')}

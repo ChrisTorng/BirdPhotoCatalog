@@ -4,7 +4,7 @@ A local-first photo library with English and Traditional Chinese interfaces, ind
 
 ## Server (Windows)
 
-Requires Python 3.12. In PowerShell:
+Requires Python 3.12 or later (server verified on Windows Python 3.15.3). In PowerShell:
 
 ```powershell
 git clone https://github.com/ChrisTorng/BirdPhotoCatalog.git
@@ -47,6 +47,10 @@ Enter the worker token (not the admin token). Select **Identify page** or **Iden
 - EXIF capture time is preferred; folder date is the fallback. Match checklists by date, confirmed location aliases and checklist time. Ambiguous matches remain manual. Explicit folder species take precedence over the selected checklist, but the global visual candidates remain available for review.
 - A checklist is a candidate list, not evidence that each species appears in a particular photo. Out-of-list suggestions are flagged; distant/ambiguous detections may remain unidentified. No automatic edits to eBird.
 - Public API keys do not authorize personal historical data access. This version uses the official export; incremental eBirdDashboard synchronization and geographic/monthly frequency priors remain future work.
+
+## Archive workflow
+
+Open **Archive** as an administrator. From the Pictures root, select **ToArchive (new imports)** or **Root pure YYYY-MM-DD folders** for legacy imports. Each individual original capture timestamp is compared with complete eBird checklist intervals. Preview first; ambiguous, overlapping, missing-duration or unsupported items stay in place. Explicitly confirmed matches are proposed under `<year> eBird/Bird/<date-folder>`; confirmed unmatched items under `ManualReview/<year>/<date-folder>`. Existing descriptive folders and older year trees are not traversed. The tool preserves checksum identity, existing model results, checklist linkage and updates indexed paths after a verified move. It does not overwrite or remove source folders. See [archive workflow](ARCHIVING.md).
 
 ## Browsing and review
 
