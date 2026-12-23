@@ -32,6 +32,7 @@ class Finish(BaseModel):
     model:str=''
     boxes:list[Box]=Field(default_factory=list,max_length=1000)
     error:str|None=None
+    blur_suggested:bool=False
 class Lease(BaseModel):
     lease:str
 class Loc(BaseModel):
@@ -181,7 +182,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
             if value:cond += [f"EXISTS(SELECT 1 FROM json_each({source}) b JOIN taxa t ON t.code=json_extract(b.value,'$.code') WHERE t.{key} LIKE ?)"];params += ['%'+value+'%']
         from catalog import short_name
         with cat.connect() as c:
-            rows=c.execute("SELECT p.id,p.captured,p.reviewed,p.shared,r.model,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id WHERE "+' AND '.join(cond)+' ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id LIMIT ? OFFSET ?',params+[limit+1,page*limit]).fetchall()
+            rows=c.execute("SELECT p.id,p.captured,p.reviewed,p.shared,r.model,r.blur_suggested,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id WHERE "+' AND '.join(cond)+' ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id LIMIT ? OFFSET ?',params+[limit+1,page*limit]).fetchall()
             # Gallery returns only compact labels, not candidate lists, paths, or checklist details.
             raw=[json.loads(row['boxes']) for row in rows[:limit]]
             codes={b['code'] for bs in raw for b in bs if b.get('code')}
@@ -197,7 +198,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
                     if t and (not b.get('sci') or t['sci']==b['sci']):name=t['name']
                     labels.append({'code':b.get('code'),'name':name,'english':(t.get('english') if t else None) or b.get('english'),'short':short_name(b.get('code'),name or '未辨識')})
                 item={'id':row['id'],'captured':row['captured'],'boxes':labels}
-                if owner:item.update(reviewed=row['reviewed'],shared=row['shared'],model=row['model'])
+                if owner:item.update(reviewed=row['reviewed'],shared=row['shared'],model=row['model'],blur_suggested=bool(row['blur_suggested']) and not row['reviewed'] and not row['shared'])
                 items.append(item)
         return {'items':items,'more':len(rows)>limit}
     @app.get('/api/photo/{sha}')
@@ -230,7 +231,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
             else:ids=b.ids
             count=0
             for sha in ids:
-                cur=c.execute("INSERT INTO jobs(photo) SELECT id FROM photos WHERE id=? ON CONFLICT(photo) DO UPDATE SET state='pending',lease=NULL,deadline=NULL,attempts=0,error=NULL WHERE jobs.state IN ('done','failed')",(sha,));count+=cur.rowcount
+                cur=c.execute("INSERT INTO jobs(photo) SELECT id FROM photos WHERE id=? AND EXISTS(SELECT 1 FROM files WHERE photo=photos.id AND available=1) ON CONFLICT(photo) DO UPDATE SET state='pending',lease=NULL,deadline=NULL,attempts=0,error=NULL WHERE jobs.state IN ('done','failed')",(sha,));count+=cur.rowcount
         return {'queued':count}
     @app.post('/api/worker/claim')
     def claim(req:Request):
@@ -267,9 +268,11 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
             if b.error:
                 c.execute("UPDATE jobs SET state='failed',lease=NULL,error=? WHERE photo=?",(b.error[:500],sha))
             else:
-                c.execute('INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,NULL)',(sha,b.model,json.dumps(cat.align_boxes(c,boxes),ensure_ascii=False),'[]',time.time()))
+                c.execute('INSERT OR REPLACE INTO results(photo,model,boxes,global_candidates,created,error,blur_suggested) VALUES(?,?,?,?,?,NULL,?)',(sha,b.model,json.dumps(cat.align_boxes(c,boxes),ensure_ascii=False),'[]',time.time(),int(b.blur_suggested)))
                 c.execute("UPDATE jobs SET state='done',lease=NULL,error=NULL WHERE photo=?",(sha,))
         return {'ok':True}
+    from photo_trash import install_trash_routes
+    install_trash_routes(app,cat,require)
     from archive_routes import install_archive_routes
     install_archive_routes(app,cat,require)
     app.state.catalog=cat;return app

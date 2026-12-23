@@ -10,7 +10,7 @@ TAX=b'SPECIES_CODE,SCIENTIFIC_NAME,COMMON_NAME,FAMILY_COM_NAME,CATEGORY,REPORT_A
 EB=b'Submission ID,Common Name,Scientific Name,Count,Location ID,Location,Latitude,Longitude,Date,Time,Duration (Min)\nS1,Great Egret,Ardea alba,3,L1,Park,25,121,2026-07-01,08:00,60\nS2,Common Kingfisher,Alcedo atthis,1,L2,River,25,122,2026-07-01,10:00,60\n'
 class CatalogTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.base=Path(self.tmp.name);self.p=self.base/'photos'/'20260701';self.p.mkdir(parents=True)
+        self.tmp=tempfile.TemporaryDirectory();self.base=Path(self.tmp.name).resolve();self.p=self.base/'photos'/'20260701';self.p.mkdir(parents=True)
         self.file=self.p/'a.jpg';im=Image.new('RGB',(200,100),'red');ex=im.getexif();ex[36867]='2026:07:01 08:15:00';im.save(self.file,exif=ex)
         self.sha=digest(self.file);self.app=make_app(self.base/'data','owner','worker');self.cat=self.app.state.catalog;self.client=TestClient(self.app)
         self.rid=self.cat.add_root(self.p.parent,'Birds');self.cat.scan(self.rid)
@@ -77,6 +77,24 @@ class CatalogTests(unittest.TestCase):
         r=self.client.put('/api/folder-context',headers=OW,json={'root':self.rid,'folder':'20260701','species':['comkin1'],'location_id':'L2'})
         self.assertEqual(r.status_code,200,r.text)
         ctx=self.cat.detail(self.sha)['context'];self.assertEqual(ctx['basis'],'folder');self.assertEqual(ctx['candidates'][0]['code'],'comkin1');self.assertIsNone(ctx['checklist'])
+    def test_trash_requires_owner_and_confirmation_and_preserves_content(self):
+        body={'ids':[self.sha],'confirm':'MOVE SELECTED TO TRASH'}
+        self.assertEqual(self.client.post('/api/photos/trash',json=body).status_code,403)
+        self.assertEqual(self.client.post('/api/photos/trash',headers=OW,json={**body,'confirm':''}).status_code,400)
+        self.assertTrue(self.file.exists())
+        self.client.put('/api/photo/'+self.sha,headers=OW,json={'revision':0,'boxes':[],'shared':True})
+        self.assertEqual(self.client.post('/api/photos/trash',headers=OW,json=body).json()['moved'],[self.sha])
+        self.assertFalse(self.file.exists())
+        recovered=list((self.cat.dir/'photo-trash').glob('*/a.jpg'))
+        self.assertEqual(len(recovered),1);self.assertEqual(digest(recovered[0]),self.sha)
+        self.assertEqual(self.client.get('/api/photos',headers=OW).json()['items'],[])
+        self.assertEqual(self.client.get('/api/image/'+self.sha).status_code,404)
+        self.assertEqual(self.client.post('/api/jobs',headers=OW,json={'ids':[self.sha]}).json()['queued'],0)
+    def test_trash_duplicate_refuses(self):
+        (self.p/'b.jpg').write_bytes(self.file.read_bytes());self.cat.scan(self.rid)
+        r=self.client.post('/api/photos/trash',headers=OW,json={'ids':[self.sha],'confirm':'MOVE SELECTED TO TRASH'}).json()
+        self.assertEqual(r['moved'],[]);self.assertEqual(len(r['skipped']),1)
+        self.assertTrue(self.file.exists())
     def test_exif_orientation(self):
         im=Image.new('RGB',(100,200),'blue');ex=im.getexif();ex[274]=6;p=self.p/'oriented.jpg';im.save(p,exif=ex);self.cat.scan(self.rid)
         d=self.cat.detail(digest(p));self.assertEqual((d['width'],d['height']),(200,100))

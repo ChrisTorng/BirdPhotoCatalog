@@ -22,7 +22,7 @@ class ApplyRequest(BaseModel):
     confirmation:str
 def install_archive_routes(app,cat,require):
     folder=cat.dir/'archive-previews'
-    lock=threading.Lock()
+    lock=cat.maintenance_lock
     state={'state':'idle'}
     def base_name(s):
         if not re.fullmatch(r'[A-Za-z0-9_.-]{1,120}',s) or s in ('.','..'):raise HTTPException(400,'Invalid identifier')

@@ -6,7 +6,7 @@ import numpy as np
 MODEL_REPO='johnlian/WingCLIP-0.3'
 MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
 FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
-MODEL='WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+MODEL='Detector v2 containment + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
 def download_models(directory):
     # Model files are directly downloaded from the pinned public revision, never committed.
     from huggingface_hub import snapshot_download
@@ -75,11 +75,38 @@ def iou(a,b):
     x=max(a[0],b[0]);y=max(a[1],b[1]);r=min(a[2],b[2]);d=min(a[3],b[3])
     inter=max(0,r-x)*max(0,d-y)
     return inter/max(1e-8,(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-inter)
+def coverage(inner, outer):
+    x=max(inner[0],outer[0]); y=max(inner[1],outer[1])
+    r=min(inner[2],outer[2]); d=min(inner[3],outer[3])
+    return max(0,r-x)*max(0,d-y)/max(1e-8,(inner[2]-inner[0])*(inner[3]-inner[1]))
+
 def dedup(boxes):
+    # Whole-image detections are authoritative over clipped tile fragments.
+    # Keep distinct adjacent birds; reject near-contained part boxes.
     result=[]
     for b,s in sorted(boxes,key=lambda x:-x[1]):
-        if not any(iou(b,x[0])>.45 for x in result):result.append((b,s))
+        if not any(iou(b,a)>.45 or coverage(b,a)>.78 or coverage(a,b)>.78 for a,_ in result):
+            result.append((b,s))
     return result
+
+def combine_detections(full, tiles, threshold=.25):
+    anchors=dedup([(b,s) for b,s in full if s>=max(.55,threshold)])
+    tiles=[(b,s) for b,s in tiles if s>=max(.75,threshold)
+           and not any(iou(b,a)>.20 or coverage(b,a)>.55 or coverage(a,b)>.65 for a,_ in anchors)]
+    return anchors+dedup(tiles)
+
+def focus_score(im):
+    # Normalize crop size; a low Laplacian response is a suggestion, not proof.
+    im=im.convert('L')
+    if min(im.size)<64:return None
+    im.thumbnail((256,256),Image.Resampling.LANCZOS)
+    a=np.asarray(im,dtype=np.float32)
+    lap=4*a[1:-1,1:-1]-a[:-2,1:-1]-a[2:,1:-1]-a[1:-1,:-2]-a[1:-1,2:]
+    return float(np.var(lap))
+
+def suggest_blur(crops):
+    scores=[focus_score(im) for im in crops]
+    return bool(scores and all(s is not None and s<12 for s in scores))
 class Detector:
     def __init__(self,device,threshold=.25):
         import torch
@@ -99,7 +126,7 @@ class Detector:
             return sorted(set([*range(0,max(1,n-1152),896),n-1152]))
         regions=[(0,0,w,h)]
         if max(w,h)>1500:regions.extend((x,y,min(x+1152,w),min(y+1152,h)) for y in starts(h) for x in starts(w))
-        all_boxes=[]
+        full=[];tiles=[]
         for x,y,r,d in regions:
             tile=im.crop((x,y,r,d));a=np.array(tile,dtype=np.float32)/255
             tensor=self.torch.from_numpy(a.transpose(2,0,1)).to(self.device)
@@ -107,8 +134,14 @@ class Detector:
             for box,label,score in zip(pred['boxes'].cpu().tolist(),pred['labels'].cpu().tolist(),pred['scores'].cpu().tolist()):
                 if label!=self.bird or score<self.threshold:continue
                 b=[max(0,min(1,(box[0]+x)/w)),max(0,min(1,(box[1]+y)/h)),max(0,min(1,(box[2]+x)/w)),max(0,min(1,(box[3]+y)/h))]
-                if b[2]>b[0] and b[3]>b[1]:all_boxes.append((b,score))
-        return dedup(all_boxes)[:1000]
+                if b[2]<=b[0] or b[3]<=b[1]:continue
+                if (x,y,r,d)==(0,0,w,h):full.append((b,score))
+                else:
+                    # A tile-edge box is likely only a cropped part. Overlapping
+                    # neighboring tiles can still detect complete small birds.
+                    if (x>0 and box[0]<8) or (y>0 and box[1]<8) or (r<w and box[2]>tile.width-8) or (d<h and box[3]>tile.height-8):continue
+                    tiles.append((b,score))
+        return combine_detections(full,tiles,self.threshold)[:1000]
 class Pipeline:
     def __init__(self,directory,device,threshold=.25):
         self.detector=Detector(device,threshold);self.classifier=Classifier(directory,device)
@@ -118,6 +151,7 @@ class Pipeline:
         for (x,y,r,d),score in found:
             pad=.1*max(r-x,d-y)
             crops.append(im.crop((int(max(0,x-pad)*w),int(max(0,y-pad)*h),min(w,math.ceil((r+pad)*w)),min(h,math.ceil((d+pad)*h)))))
+        self.blur_suggested=suggest_blur(crops)
         predictions=self.classifier.classify(crops,context)
         output=[]
         for ((x,y,r,d),s),p in zip(found,predictions):

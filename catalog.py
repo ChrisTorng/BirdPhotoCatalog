@@ -80,9 +80,10 @@ class Catalog:
     def __init__(self,directory):
         self.dir=Path(directory).resolve(); self.dir.mkdir(parents=True,exist_ok=True)
         self.db=self.dir/'catalog.sqlite3'; self.cache=self.dir/'thumbs'; self.cache.mkdir(exist_ok=True)
-        self.thumbnail_slots=threading.BoundedSemaphore(2);self.scan_lock=threading.Lock();self.scan_status={'state':'idle'}
+        self.thumbnail_slots=threading.BoundedSemaphore(2);self.scan_lock=threading.Lock();self.maintenance_lock=threading.Lock();self.scan_status={'state':'idle'}
         with self.connect() as c:
             c.executescript(SCHEMA)
+            if "blur_suggested" not in {r["name"] for r in c.execute("PRAGMA table_info(results)")}:c.execute("ALTER TABLE results ADD COLUMN blur_suggested INTEGER NOT NULL DEFAULT 0")
             if 'auto_checklist' not in {r['name'] for r in c.execute('PRAGMA table_info(photos)')}:c.execute('ALTER TABLE photos ADD COLUMN auto_checklist TEXT')
             c.execute('CREATE INDEX IF NOT EXISTS photos_auto ON photos(auto_checklist)')
             if 'english' not in {r['name'] for r in c.execute('PRAGMA table_info(taxa)')}:c.execute("ALTER TABLE taxa ADD COLUMN english TEXT DEFAULT ''")
@@ -284,7 +285,7 @@ class Catalog:
     def detail(self,sha,owner=True):
         with self.connect() as c:
             p=c.execute('SELECT * FROM photos WHERE id=?',(sha,)).fetchone()
-            if not p or (not owner and not p['shared']):return None
+            if not p or (not owner and (not p['shared'] or not c.execute('SELECT 1 FROM files WHERE photo=? AND available=1',(sha,)).fetchone())):return None
             r=c.execute('SELECT * FROM results WHERE photo=?',(sha,)).fetchone()
             edit=c.execute('SELECT * FROM edits WHERE photo=?',(sha,)).fetchone()
             boxes=self.align_boxes(c,json.loads(edit['boxes'] if edit else r['boxes'] if r else '[]'))

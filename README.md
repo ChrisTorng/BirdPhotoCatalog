@@ -69,3 +69,5 @@ python -m unittest discover -s tests -v
 ```
 
 See [test report](TESTING.md) for verification and remaining hardware checks.
+
+Photo management: on the owner gallery, select or deselect photos (possible blur is preselected), then confirm Move to trash. Originals are moved only to a recoverable photo-trash directory under catalog data, with a per-file recovery manifest. Multiple indexed copies and modified files are refused. No automatic deletion. Re-identify older results to use the updated detector and blur suggestions.

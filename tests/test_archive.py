@@ -16,7 +16,7 @@ def make(p,when,color='blue'):
     im.save(p,exif=e)
 class ArchiveTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.base=Path(self.tmp.name);self.pictures=self.base/'Pictures';self.pictures.mkdir()
+        self.tmp=tempfile.TemporaryDirectory();self.base=Path(self.tmp.name).resolve();self.pictures=self.base/'Pictures';self.pictures.mkdir()
         self.inbox=self.pictures/'ToArchive';self.inbox.mkdir()
         self.dest=self.pictures/'2026 eBird';self.manual=self.pictures/'ManualReview'/'2026'
         self.db=self.base/'data';self.cat=Catalog(self.db);self.cat.add_root(self.pictures,'Test')
@@ -51,7 +51,7 @@ class ArchiveTests(unittest.TestCase):
         old=self.pictures/'2026-07-01'/'old.jpg';make(old,'2026:07:01 08:45:00','black');self.cat.scan(1)
         with self.cat.connect() as c:
             sha=c.execute("SELECT photo FROM files WHERE path='2026-07-01/old.jpg'").fetchone()[0]
-            c.execute("INSERT INTO results VALUES(?,?,?,?,?,NULL)",(sha,'test','[]','[]',1.0))
+            c.execute("INSERT INTO results(photo,model,boxes,global_candidates,created,error) VALUES(?,?,?,?,?,NULL)",(sha,'test','[]','[]',1.0))
         new=self.inbox/'2026-07-01'/'old.jpg';old.rename(new)
         rows,_,_=self.preview()
         row=next(x for x in rows if x['relative'].endswith('old.jpg'))

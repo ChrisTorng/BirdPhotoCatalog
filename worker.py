@@ -27,7 +27,7 @@ def main():
                     if hashlib.sha256(r.content).hexdigest()!=sha:raise ValueError('照片內容已變更，請重新掃描')
                     with Image.open(io.BytesIO(r.content)) as im:
                         boxes=pipe.run(im,job['context'])
-                    result={'lease':lease,'model':MODEL,'boxes':boxes}
+                    result={'lease':lease,'model':MODEL,'boxes':boxes,'blur_suggested':pipe.blur_suggested}
                     print(sha[:8],len(boxes),'birds detected',flush=True)
                 except Exception as e:result={'lease':lease,'error':str(e)}
                 finally:done.set()
