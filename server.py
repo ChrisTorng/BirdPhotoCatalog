@@ -1,0 +1,288 @@
+import argparse, hmac, json, os, re, secrets, threading, time, uuid, math
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
+from catalog import Catalog
+
+STATIC=Path(__file__).with_name('static')
+class Root(BaseModel):
+    path:str
+    label:str=''
+class Box(BaseModel):
+    box:list[float]=Field(min_length=4,max_length=4)
+    code:str|None=None
+    name:str|None=None
+    english:str|None=None
+    sci:str|None=None
+    detection:float|None=None
+    score:float|None=None
+    candidates:list[dict]=Field(default_factory=list,max_length=20)
+    outside:dict|None=None
+class Edit(BaseModel):
+    revision:int
+    boxes:list[Box]=Field(max_length=1000)
+    shared:bool=False
+    checklist:str|None=None
+class Queue(BaseModel):
+    ids:list[str]=Field(default_factory=list,max_length=500)
+    all_pending:bool=False
+class Finish(BaseModel):
+    lease:str
+    model:str=''
+    boxes:list[Box]=Field(default_factory=list,max_length=1000)
+    error:str|None=None
+class Lease(BaseModel):
+    lease:str
+class Loc(BaseModel):
+    alias:str
+    location_id:str
+class Folder(BaseModel):
+    root:int
+    folder:str
+    location_id:str|None=None
+    species:list[str]=Field(default_factory=list,max_length=100)
+def validated_boxes(boxes):
+    for b in boxes:
+        x,y,w,h=b.box
+        if not all(math.isfinite(v) for v in (x,y,w,h)) or min(x,y,w,h)<0 or w<=0 or h<=0 or x+w>1.00001 or y+h>1.00001:raise HTTPException(400,'無效鳥框')
+    return [b.model_dump() for b in boxes]
+def make_app(directory,owner_token,worker_token,allowed_hosts=None):
+    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+    if allowed_hosts:
+        from starlette.middleware.trustedhost import TrustedHostMiddleware
+        app.add_middleware(TrustedHostMiddleware,allowed_hosts=allowed_hosts,www_redirect=False)
+    cat=Catalog(directory)
+    def role(req):
+        header=req.headers.get('authorization','')
+        token=header[7:] if header.startswith('Bearer ') else ''
+        if token and hmac.compare_digest(token.encode(),owner_token.encode()):return 'owner'
+        if token and hmac.compare_digest(token.encode(),worker_token.encode()):return 'worker'
+        if header:raise HTTPException(401,'驗證失敗')
+        return 'guest'
+    def require(req,*roles):
+        r=role(req)
+        if r not in roles:raise HTTPException(403,'僅管理員或辨識工作程式可操作')
+        return r
+    @app.middleware('http')
+    async def headers(req,call_next):
+        resp=await call_next(req)
+        resp.headers['Cache-Control']='no-store';resp.headers['X-Content-Type-Options']='nosniff'
+        resp.headers['Content-Security-Policy']="default-src 'self'; img-src 'self' blob:; object-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+        return resp
+    @app.get('/')
+    def home():return FileResponse(STATIC/'index.html')
+    @app.get('/assets/{name}')
+    def assets(name:str):
+        if name not in ('app.js','style.css'):raise HTTPException(404)
+        return FileResponse(STATIC/name)
+    @app.get('/api/status')
+    def status(req:Request):
+        r=role(req)
+        if r!='owner':return {'role':'guest'}
+        with cat.connect() as c:
+            counts={r['state']:r['n'] for r in c.execute('SELECT state,count(*) n FROM jobs GROUP BY state')}
+        return {'role':r,'roots':cat.roots(),'scan':cat.scan_status,'jobs':counts}
+    @app.post('/api/roots')
+    def root(req:Request,body:Root):
+        require(req,'owner')
+        try:return {'id':cat.add_root(body.path,body.label)}
+        except ValueError as e:raise HTTPException(400,str(e))
+    @app.post('/api/scan/{rid}')
+    def scan(rid:int,req:Request):
+        require(req,'owner')
+        if cat.scan_lock.locked():raise HTTPException(409,'正在掃描')
+        if not any(x['id']==rid for x in cat.roots()):raise HTTPException(404)
+        def run():
+            try:cat.scan(rid)
+            except Exception as e:cat.scan_status={'state':'error','error':str(e)}
+        threading.Thread(target=run,daemon=True).start()
+        return {'state':'started'}
+    @app.get('/api/folders')
+    def folders(req:Request):
+        require(req,'owner');return cat.folders()
+    @app.post('/api/import/{kind}')
+    async def import_csv(kind:str,req:Request):
+        require(req,'owner')
+        data=bytearray()
+        async for chunk in req.stream():
+            if len(data)+len(chunk)>64*1024*1024:raise HTTPException(413,'檔案超過 64 MB')
+            data.extend(chunk)
+        try:
+            if kind=='ebird':return cat.import_ebird(bytes(data))
+            if kind=='taxonomy':return {'taxa':cat.import_taxonomy(bytes(data))}
+            raise HTTPException(404)
+        except (ValueError,KeyError,UnicodeError) as e:raise HTTPException(400,str(e))
+    @app.get('/api/taxa')
+    def taxa(req:Request,q:str='',limit:int=40):
+        role(req)
+        from catalog import ALIASES,short_name
+        aliases=[k for k,v in ALIASES.items() if q and q in k]
+        codes=list({ALIASES[k]['code'] for k in aliases})
+        with cat.connect() as c:
+            qlike='%'+q+'%';sql="SELECT code,name,english,sci,family,genus FROM taxa WHERE category='species' AND (name LIKE ? OR sci LIKE ? OR code LIKE ? OR family LIKE ? OR english LIKE ?"
+            params=[qlike]*5
+            if codes:sql+=' OR code IN ('+','.join('?' for _ in codes)+')';params+=codes
+            rows=[dict(r) for r in c.execute(sql+') ORDER BY name LIMIT ?',params+[min(max(limit,1),100)])]
+        for row in rows:row['short']=short_name(row['code'],row['name'])
+        if q:
+            for code in codes:
+                if code not in {r['code'] for r in rows}:
+                    name=next(v['name'] for v in ALIASES.values() if v['code']==code)
+                    rows.append({'code':code,'name':name,'short':short_name(code,name),'sci':'','family':'','genus':''})
+        return rows[:100]
+    @app.get('/api/locations')
+    def locations(req:Request):
+        require(req,'owner')
+        with cat.connect() as c:
+            return {'locations':[dict(r) for r in c.execute('SELECT DISTINCT location_id,location FROM checklists ORDER BY location')],'aliases':[dict(r) for r in c.execute('SELECT * FROM location_alias')]}
+    @app.put('/api/location-alias')
+    def loc_alias(req:Request,b:Loc):
+        require(req,'owner')
+        if not b.alias.strip():raise HTTPException(400)
+        with cat.connect() as c:
+            if not c.execute('SELECT 1 FROM checklists WHERE location_id=?',(b.location_id,)).fetchone():raise HTTPException(400,'未知地點')
+            c.execute('INSERT OR REPLACE INTO location_alias VALUES(?,?)',(b.alias.strip(),b.location_id))
+        cat.relink()
+        return {'ok':True}
+    @app.put('/api/folder-context')
+    def folder_context(req:Request,b:Folder):
+        require(req,'owner')
+        if not any(x['id']==b.root for x in cat.roots()) or '..' in Path(b.folder).parts:raise HTTPException(400)
+        with cat.connect() as c:c.execute('INSERT OR REPLACE INTO folder_context VALUES(?,?,?,?)',(b.root,b.folder,b.location_id,json.dumps(b.species)))
+        cat.relink()
+        return {'ok':True}
+    @app.get('/api/photos')
+    def photos(req:Request,root:int|None=None,folder:str='',start:str='',end:str='',location:str='',species:str='',family:str='',genus:str='',match:str='any',min_birds:int=0,unknown:bool=False,unreviewed:bool=False,page:int=0,limit:int=80):
+        owner=role(req)=='owner'
+        if not owner and any((root,folder,location,unreviewed)):raise HTTPException(403)
+        limit=min(max(limit,1),120);page=max(page,0)
+        cond=["EXISTS(SELECT 1 FROM files WHERE photo=p.id AND available=1)"];params=[]
+        if not owner:cond+=['p.shared=1']
+        if root:
+            cond+=["EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1 AND f.root=? AND (?='' OR ?='.' OR substr(f.path,1,length(?)+1)=?||'/'))"]
+            params += [root,folder,folder,folder,folder]
+        if start:cond+=['substr(p.captured,1,10)>=?'];params+=[start]
+        if end:cond+=['substr(p.captured,1,10)<=?'];params+=[end]
+        if location:
+            cond+=["EXISTS(SELECT 1 FROM checklists cl WHERE cl.location_id=? AND (cl.id=COALESCE(p.checklist,p.auto_checklist)))"];params+=[location]
+        if unreviewed:cond+=['p.reviewed=0']
+        source="COALESCE(e.boxes,r.boxes,'[]')"
+        if min_birds:cond += [f'json_array_length({source})>=?'];params += [min_birds]
+        if unknown:cond += [f"EXISTS(SELECT 1 FROM json_each({source}) WHERE json_extract(value,'$.code') IS NULL)"]
+        codes=[s.strip() for s in species.split(',') if s.strip()][:100]
+        if codes:
+            if match=='all':
+                for code in codes:
+                    cond += [f"EXISTS(SELECT 1 FROM json_each({source}) WHERE json_extract(value,'$.code')=?)"];params += [code]
+            else:
+                cond += [f"EXISTS(SELECT 1 FROM json_each({source}) WHERE json_extract(value,'$.code') IN ({','.join('?' for _ in codes)}))"];params += codes
+        for key,value in [('family',family),('genus',genus)]:
+            if value:cond += [f"EXISTS(SELECT 1 FROM json_each({source}) b JOIN taxa t ON t.code=json_extract(b.value,'$.code') WHERE t.{key} LIKE ?)"];params += ['%'+value+'%']
+        from catalog import short_name
+        with cat.connect() as c:
+            rows=c.execute("SELECT p.id,p.captured,p.reviewed,p.shared,r.model,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id WHERE "+' AND '.join(cond)+' ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id LIMIT ? OFFSET ?',params+[limit+1,page*limit]).fetchall()
+            # Gallery returns only compact labels, not candidate lists, paths, or checklist details.
+            raw=[json.loads(row['boxes']) for row in rows[:limit]]
+            codes={b['code'] for bs in raw for b in bs if b.get('code')}
+            lookup={}
+            if codes:
+                for t in c.execute('SELECT code,sci,name,english FROM taxa WHERE code IN ('+','.join('?' for _ in codes)+')',list(codes)):
+                    lookup[t['code']]=dict(t)
+            items=[]
+            for row,bs in zip(rows,raw):
+                labels=[]
+                for b in bs:
+                    t=lookup.get(b.get('code'));name=b.get('name')
+                    if t and (not b.get('sci') or t['sci']==b['sci']):name=t['name']
+                    labels.append({'code':b.get('code'),'name':name,'english':(t.get('english') if t else None) or b.get('english'),'short':short_name(b.get('code'),name or '未辨識')})
+                item={'id':row['id'],'captured':row['captured'],'boxes':labels}
+                if owner:item.update(reviewed=row['reviewed'],shared=row['shared'],model=row['model'])
+                items.append(item)
+        return {'items':items,'more':len(rows)>limit}
+    @app.get('/api/photo/{sha}')
+    def photo(sha:str,req:Request):
+        d=cat.detail(sha,role(req)=='owner')
+        if not d:raise HTTPException(404)
+        return d
+    @app.get('/api/image/{sha}')
+    def image(sha:str,req:Request,size:int=400):
+        r=role(req);size=400 if size<=400 else 1600
+        if not cat.detail(sha,r=='owner'):raise HTTPException(404)
+        try:return FileResponse(cat.thumbnail(sha,size),media_type='image/jpeg')
+        except (OSError,ValueError):raise HTTPException(404,'圖片離線')
+    @app.put('/api/photo/{sha}')
+    def edit(sha:str,req:Request,b:Edit):
+        require(req,'owner');boxes=validated_boxes(b.boxes)
+        with cat.connect() as c:
+            if b.checklist and not c.execute('SELECT 1 FROM checklists WHERE id=?',(b.checklist,)).fetchone():raise HTTPException(400,'找不到鳥單')
+            cur=c.execute('UPDATE photos SET revision=revision+1,shared=?,reviewed=1,checklist=? WHERE id=? AND revision=?',(int(b.shared),b.checklist,sha,b.revision))
+            if not cur.rowcount:raise HTTPException(409,'另一台已更新，請重新開啟')
+            c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,json.dumps(boxes,ensure_ascii=False),time.time()))
+        if not b.checklist:cat.relink()
+        return cat.detail(sha)
+    @app.post('/api/jobs')
+    def queue(req:Request,b:Queue):
+        require(req,'owner')
+        with cat.connect() as c:
+            if b.all_pending:
+                ids=[r[0] for r in c.execute("SELECT id FROM photos p WHERE reviewed=0 AND NOT EXISTS(SELECT 1 FROM results WHERE photo=p.id) AND EXISTS(SELECT 1 FROM files WHERE photo=p.id AND available=1)")]
+            else:ids=b.ids
+            count=0
+            for sha in ids:
+                cur=c.execute("INSERT INTO jobs(photo) SELECT id FROM photos WHERE id=? ON CONFLICT(photo) DO UPDATE SET state='pending',lease=NULL,deadline=NULL,attempts=0,error=NULL WHERE jobs.state IN ('done','failed')",(sha,));count+=cur.rowcount
+        return {'queued':count}
+    @app.post('/api/worker/claim')
+    def claim(req:Request):
+        require(req,'worker')
+        with cat.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            now=time.time()
+            c.execute("UPDATE jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,lease=NULL,error='工作程式中斷或逾時' WHERE state='running' AND deadline<?",(now,))
+            row=c.execute("SELECT photo FROM jobs WHERE state='pending' ORDER BY rowid LIMIT 1").fetchone()
+            if not row:return {'job':None}
+            sha=row['photo'];lease=secrets.token_hex(24)
+            c.execute("UPDATE jobs SET state='running',lease=?,deadline=?,attempts=attempts+1,error=NULL WHERE photo=?",(lease,now+900,sha))
+            return {'job':sha,'lease':lease,'context':cat.context(c,sha)}
+    @app.get('/api/worker/image/{sha}')
+    def original(sha:str,req:Request):
+        require(req,'worker')
+        lease=req.headers.get('x-job-lease','')
+        with cat.connect() as c:
+            if not c.execute("SELECT 1 FROM jobs WHERE photo=? AND state='running' AND lease=? AND deadline>?",(sha,lease,time.time())).fetchone():raise HTTPException(409)
+        try:return FileResponse(cat.photo_path(sha),media_type='application/octet-stream')
+        except FileNotFoundError as e:raise HTTPException(404,str(e))
+    @app.post('/api/worker/heartbeat/{sha}')
+    def heartbeat(sha:str,req:Request,b:Lease):
+        require(req,'worker')
+        with cat.connect() as c:
+            if not c.execute("UPDATE jobs SET deadline=? WHERE photo=? AND lease=? AND state='running' AND deadline>?",(time.time()+900,sha,b.lease,time.time())).rowcount:raise HTTPException(409)
+        return {'ok':True}
+    @app.post('/api/worker/finish/{sha}')
+    def finish(sha:str,req:Request,b:Finish):
+        require(req,'worker');boxes=validated_boxes(b.boxes)
+        with cat.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute("SELECT 1 FROM jobs WHERE photo=? AND state='running' AND lease=? AND deadline>?",(sha,b.lease,time.time())).fetchone():raise HTTPException(409)
+            if b.error:
+                c.execute("UPDATE jobs SET state='failed',lease=NULL,error=? WHERE photo=?",(b.error[:500],sha))
+            else:
+                c.execute('INSERT OR REPLACE INTO results VALUES(?,?,?,?,?,NULL)',(sha,b.model,json.dumps(cat.align_boxes(c,boxes),ensure_ascii=False),'[]',time.time()))
+                c.execute("UPDATE jobs SET state='done',lease=NULL,error=NULL WHERE photo=?",(sha,))
+        return {'ok':True}
+    app.state.catalog=cat;return app
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument('--data',default='data');ap.add_argument('--host',default='127.0.0.1');ap.add_argument('--port',type=int,default=8765);ap.add_argument('--ssl-certfile');ap.add_argument('--ssl-keyfile');ap.add_argument('--allow-host',action='append',default=[],help='LAN URLs allowed Host name or IP, no wildcard');args=ap.parse_args()
+    if args.host not in ('127.0.0.1','localhost','::1') and not args.allow_host:ap.error('LAN 模式請以 --allow-host 指定伺服器名稱或 IP（可重複）')
+    if any('*' in x for x in args.allow_host):ap.error('不允許萬用 Host')
+    directory=Path(args.data);directory.mkdir(parents=True,exist_ok=True);secret=directory/'tokens.json'
+    if secret.exists():tokens=json.loads(secret.read_text())
+    else:
+        tokens={'owner':secrets.token_urlsafe(32),'worker':secrets.token_urlsafe(32)}
+        with open(secret,'x',encoding='utf-8') as f:json.dump(tokens,f)
+        if os.name!='nt':secret.chmod(0o600)
+    print('管理員金鑰：'+tokens['owner']);print('GPU 工作程式金鑰：'+tokens['worker'])
+    print('家用 LAN 服務請限制 Windows Firewall 範圍，切勿做 Internet port forwarding。')
+    import uvicorn
+    uvicorn.run(make_app(directory,tokens['owner'],tokens['worker'],['localhost','127.0.0.1',*args.allow_host]),host=args.host,port=args.port,ssl_certfile=args.ssl_certfile,ssl_keyfile=args.ssl_keyfile)
+if __name__=='__main__':main()

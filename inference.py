@@ -1,0 +1,127 @@
+"""Optional GPU worker inference; no photos are uploaded to a model provider."""
+import argparse, io, json, math, os, time
+from pathlib import Path
+from PIL import Image, ImageOps
+import numpy as np
+MODEL_REPO='johnlian/WingCLIP-0.3'
+MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
+FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
+MODEL='WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+def download_models(directory):
+    # Model files are directly downloaded from the pinned public revision, never committed.
+    from huggingface_hub import snapshot_download
+    snapshot_download(repo_id=MODEL_REPO,revision=MODEL_REV,allow_patterns=FILES,local_dir=directory)
+def preprocess(im):
+    im=im.convert('RGB');w,h=im.size;ratio=248/min(w,h)
+    im=im.resize((max(248,round(w*ratio)),max(248,round(h*ratio))),Image.Resampling.BICUBIC)
+    x=(im.width-224)//2;y=(im.height-224)//2
+    a=np.asarray(im.crop((x,y,x+224,y+224)),dtype=np.float32)/255
+    a=(a-np.array([.48145466,.4578275,.40821073],np.float32))/np.array([.26862954,.26130258,.27577711],np.float32)
+    return a.transpose(2,0,1)
+class Classifier:
+    def __init__(self,directory,device):
+        import onnxruntime as ort
+        if device=='cuda':
+            if hasattr(ort,'preload_dlls'):ort.preload_dlls()
+            if 'CUDAExecutionProvider' not in ort.get_available_providers():raise RuntimeError('ONNX Runtime CUDA provider unavailable; install GPU dependencies')
+        providers=['CUDAExecutionProvider','CPUExecutionProvider'] if device=='cuda' else ['CPUExecutionProvider']
+        p=Path(directory)
+        self.session=ort.InferenceSession(str(p/FILES[3]),providers=providers)
+        if device=='cuda' and self.session.get_providers()[0]!='CUDAExecutionProvider':raise RuntimeError('CUDA initialization failed; no silent CPU fallback')
+        self.labels=json.loads((p/FILES[0]).read_text(encoding='utf-8'))
+        self.matrix=np.load(p/FILES[1],allow_pickle=False)
+        if self.matrix.shape!=(len(self.labels),768):raise ValueError('模型分類矩陣不一致')
+        self.probe=json.loads((p/FILES[2]).read_text())
+        self.by_code={r[2]:i for i,r in enumerate(self.labels)}
+        self.by_sci={r[1]:i for i,r in enumerate(self.labels)}
+    def classify(self,images,context):
+        if not images:return []
+        features=[]
+        for start in range(0,len(images),16):
+            batch=np.stack([preprocess(x) for x in images[start:start+16]]).astype(np.float32)
+            emb=self.session.run(None,{'image':batch})[0];features.extend(emb)
+        sims=np.asarray(features)@self.matrix.T
+        target=set()
+        for row in context.get('candidates',[]):
+            a=self.by_code.get(row.get('code'));b=self.by_sci.get(row.get('sci'))
+            # Scientific-name mismatch is not silently treated as same species.
+            if a is not None and row.get('sci') and self.labels[a][1]!=row['sci']:
+                if b is not None:target.add(b)
+            elif a is not None:target.add(a)
+            elif b is not None:target.add(b)
+        def row(i,score):
+            common,sci,code=self.labels[i]
+            return {'code':code,'sci':sci,'name':common,'score':float(score)}
+        out=[]
+        for feat,s in zip(features,sims):
+            ranked=np.argsort(s)[-5:][::-1].tolist()
+            global_best=ranked[0];preferred=sorted(target,key=lambda i:s[i],reverse=True)
+            best=preferred[0] if preferred else global_best
+            alternatives=list(dict.fromkeys([best,*preferred[:4],*ranked]))[:10]
+            # Distinguish near alternatives from strong outside-list evidence; raw cosine is not probability.
+            outside=row(global_best,s[global_best]) if target and global_best not in target else None
+            if outside:outside['gap']=float(s[global_best]-s[best])
+            # Conservative heuristic pending Taiwan validation. Never claim a confident exact species from a low score.
+            runner=preferred[1] if len(preferred)>1 else next((i for i in ranked if i!=best),best)
+            uncertain=float(s[best])<0.20 or (len(preferred)!=1 and float(s[best]-s[runner])<0.008)
+            # No forced label when list excludes a much better visual match; show both for review.
+            if outside and outside['gap']>0.04:uncertain=True
+            item=row(best,s[best]);item.update(candidates=[row(i,s[i]) for i in alternatives],outside=outside)
+            if uncertain:item.update(code=None,name=None,sci=None)
+            out.append(item)
+        return out
+
+def iou(a,b):
+    x=max(a[0],b[0]);y=max(a[1],b[1]);r=min(a[2],b[2]);d=min(a[3],b[3])
+    inter=max(0,r-x)*max(0,d-y)
+    return inter/max(1e-8,(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-inter)
+def dedup(boxes):
+    result=[]
+    for b,s in sorted(boxes,key=lambda x:-x[1]):
+        if not any(iou(b,x[0])>.45 for x in result):result.append((b,s))
+    return result
+class Detector:
+    def __init__(self,device,threshold=.25):
+        import torch
+        from torchvision.models.detection import fasterrcnn_resnet50_fpn_v2,FasterRCNN_ResNet50_FPN_V2_Weights
+        if device=='cuda' and not torch.cuda.is_available():raise RuntimeError('PyTorch CUDA unavailable')
+        self.torch=torch;self.device=device;self.threshold=threshold
+        weights=FasterRCNN_ResNet50_FPN_V2_Weights.DEFAULT
+        self.bird=weights.meta['categories'].index('bird')
+        self.net=fasterrcnn_resnet50_fpn_v2(weights=weights,box_score_thresh=threshold,box_detections_per_img=300).eval().to(device)
+    def detect(self,im):
+        origw,origh=im.size
+        if max(im.size)>4096:
+            im=im.copy();im.thumbnail((4096,4096))
+        w,h=im.size
+        def starts(n):
+            if n<=1152:return [0]
+            return sorted(set([*range(0,max(1,n-1152),896),n-1152]))
+        regions=[(0,0,w,h)]
+        if max(w,h)>1500:regions.extend((x,y,min(x+1152,w),min(y+1152,h)) for y in starts(h) for x in starts(w))
+        all_boxes=[]
+        for x,y,r,d in regions:
+            tile=im.crop((x,y,r,d));a=np.array(tile,dtype=np.float32)/255
+            tensor=self.torch.from_numpy(a.transpose(2,0,1)).to(self.device)
+            with self.torch.inference_mode():pred=self.net([tensor])[0]
+            for box,label,score in zip(pred['boxes'].cpu().tolist(),pred['labels'].cpu().tolist(),pred['scores'].cpu().tolist()):
+                if label!=self.bird or score<self.threshold:continue
+                b=[max(0,min(1,(box[0]+x)/w)),max(0,min(1,(box[1]+y)/h)),max(0,min(1,(box[2]+x)/w)),max(0,min(1,(box[3]+y)/h))]
+                if b[2]>b[0] and b[3]>b[1]:all_boxes.append((b,score))
+        return dedup(all_boxes)[:1000]
+class Pipeline:
+    def __init__(self,directory,device,threshold=.25):
+        self.detector=Detector(device,threshold);self.classifier=Classifier(directory,device)
+    def run(self,im,context):
+        im=ImageOps.exif_transpose(im).convert('RGB');w,h=im.size
+        found=self.detector.detect(im);crops=[]
+        for (x,y,r,d),score in found:
+            pad=.1*max(r-x,d-y)
+            crops.append(im.crop((int(max(0,x-pad)*w),int(max(0,y-pad)*h),min(w,math.ceil((r+pad)*w)),min(h,math.ceil((d+pad)*h)))))
+        predictions=self.classifier.classify(crops,context)
+        output=[]
+        for ((x,y,r,d),s),p in zip(found,predictions):
+            # A few distant pixels cannot reliably establish a species; retain real boxes and alternatives.
+            if min((r-x)*w,(d-y)*h)<32:p.update(code=None,name=None,sci=None)
+            output.append(dict(p,box=[x,y,r-x,d-y],detection=float(s)))
+        return output

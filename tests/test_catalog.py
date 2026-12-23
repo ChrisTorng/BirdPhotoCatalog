@@ -1,0 +1,82 @@
+import io, json, tempfile, unittest, zipfile
+from pathlib import Path
+from fastapi.testclient import TestClient
+from PIL import Image
+from server import make_app
+from catalog import digest
+OW={'Authorization':'Bearer owner'}
+WK={'Authorization':'Bearer worker'}
+TAX=b'SPECIES_CODE,SCIENTIFIC_NAME,COMMON_NAME,FAMILY_COM_NAME,CATEGORY,REPORT_AS\ngreegr,Ardea alba,Great Egret,Herons,species,\ncomkin1,Alcedo atthis,Common Kingfisher,Kingfishers,species,\nformag1,Urocissa caerulea,Taiwan Blue Magpie,Crows,species,\n'
+EB=b'Submission ID,Common Name,Scientific Name,Count,Location ID,Location,Latitude,Longitude,Date,Time,Duration (Min)\nS1,Great Egret,Ardea alba,3,L1,Park,25,121,2026-07-01,08:00,60\nS2,Common Kingfisher,Alcedo atthis,1,L2,River,25,122,2026-07-01,10:00,60\n'
+class CatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.base=Path(self.tmp.name);self.p=self.base/'photos'/'20260701';self.p.mkdir(parents=True)
+        self.file=self.p/'a.jpg';im=Image.new('RGB',(200,100),'red');ex=im.getexif();ex[36867]='2026:07:01 08:15:00';im.save(self.file,exif=ex)
+        self.sha=digest(self.file);self.app=make_app(self.base/'data','owner','worker');self.cat=self.app.state.catalog;self.client=TestClient(self.app)
+        self.rid=self.cat.add_root(self.p.parent,'Birds');self.cat.scan(self.rid)
+    def tearDown(self):self.client.close();self.tmp.cleanup()
+    def test_move_and_duplicate(self):
+        new=self.p/'b.jpg';new.write_bytes(self.file.read_bytes());self.file.unlink();self.cat.scan(self.rid)
+        self.assertEqual(self.cat.photo_path(self.sha),new);self.assertEqual(len(self.cat.detail(self.sha)['paths']),2)
+        self.assertEqual(len(self.client.get('/api/photos',headers=OW).json()['items']),1)
+    def test_missing_root_not_deleted(self):
+        self.p.parent.rename(self.base/'moved')
+        with self.assertRaises(ValueError):self.cat.scan(self.rid)
+        self.assertEqual(self.cat.detail(self.sha)['paths'][0]['available'],1)
+    def test_ebird(self):
+        self.cat.import_taxonomy(TAX);self.cat.import_ebird(EB)
+        ctx=self.cat.detail(self.sha)['context'];self.assertEqual(ctx['checklist']['id'],'S1')
+        self.assertEqual(ctx['candidates'][0]['code'],'greegr')
+        self.assertEqual(len(self.client.get('/api/photos?location=L1',headers=OW).json()['items']),1)
+        self.assertEqual(len(self.client.get('/api/photos?location=L2',headers=OW).json()['items']),0)
+        self.cat.import_ebird(EB)
+        with self.cat.connect() as c:self.assertEqual(c.execute('SELECT count(*) FROM observations').fetchone()[0],2)
+    def test_bilingual_taxonomy(self):
+        self.cat.import_taxonomy(TAX)
+        zh=TAX.decode().replace('Great Egret','大白鷺').encode()
+        self.cat.import_taxonomy(zh)
+        self.cat.import_taxonomy(TAX)
+        with self.cat.connect() as c:
+            r=c.execute("SELECT * FROM taxa WHERE code='greegr'").fetchone()
+            self.assertEqual(r['name'],'大白鷺');self.assertEqual(r['english'],'Great Egret')
+        self.assertEqual(self.client.get('/api/taxa?q=Egret',headers=OW).json()[0]['name'],'大白鷺')
+    def test_csv_zip(self):
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,'w') as z:z.writestr('MyEBirdData.csv',EB)
+        r=self.client.post('/api/import/ebird',content=buf.getvalue(),headers=OW)
+        self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json()['checklists'],2)
+    def test_owner_guest_and_worker(self):
+        self.assertEqual(self.client.get('/api/photos').json()['items'],[])
+        self.assertEqual(self.client.get('/api/image/'+self.sha).status_code,404)
+        self.assertEqual(self.client.post('/api/jobs',json={'all_pending':True}).status_code,403)
+        self.assertEqual(self.client.get('/api/worker/image/'+self.sha,headers=WK).status_code,409)
+        self.assertEqual(self.client.post('/api/jobs',headers=OW,json={'all_pending':True}).json()['queued'],1)
+        job=self.client.post('/api/worker/claim',headers=WK).json()
+        r=self.client.get('/api/worker/image/'+self.sha,headers={**WK,'X-Job-Lease':job['lease']})
+        self.assertEqual(r.content,self.file.read_bytes())
+        boxes=[{'box':[0,0,.2,.4],'code':'greegr','name':'Great Egret','sci':'Ardea alba'},{'box':[.4,.4,.2,.3],'code':'comkin1','name':'Common Kingfisher','sci':'Alcedo atthis'},{'box':[.6,.6,.2,.3]}]
+        self.assertEqual(self.client.post('/api/worker/finish/'+self.sha,headers=WK,json={'lease':'bad','boxes':boxes}).status_code,409)
+        self.assertEqual(self.client.post('/api/worker/finish/'+self.sha,headers=WK,json={'lease':job['lease'],'model':'test','boxes':boxes}).status_code,200)
+        for query in ['species=greegr,comkin1&match=all','min_birds=3','unknown=true']:
+            self.assertEqual(len(self.client.get('/api/photos?'+query,headers=OW).json()['items']),1)
+        self.assertEqual(len(self.client.get('/api/photos?min_birds=4',headers=OW).json()['items']),0)
+        e={'revision':0,'shared':True,'boxes':boxes[:1]}
+        self.assertEqual(self.client.put('/api/photo/'+self.sha,headers=OW,json=e).status_code,200)
+        self.assertEqual(self.client.put('/api/photo/'+self.sha,headers=OW,json=e).status_code,409)
+        guest=self.client.get('/api/photo/'+self.sha).json()
+        self.assertNotIn('paths',guest);self.assertNotIn('context',guest);self.assertNotIn('candidates',guest['boxes'][0])
+        self.assertEqual(self.client.get('/api/image/'+self.sha).status_code,200)
+        self.assertEqual(self.client.post('/api/jobs',headers=OW,json={'ids':[self.sha]}).status_code,200)
+        job=self.client.post('/api/worker/claim',headers=WK).json()
+        self.client.post('/api/worker/finish/'+self.sha,headers=WK,json={'lease':job['lease'],'boxes':boxes})
+        self.assertEqual(len(self.cat.detail(self.sha)['boxes']),1) # human wins
+    def test_folder_range(self):
+        self.cat.import_ebird(EB);self.cat.import_taxonomy(TAX)
+        r=self.client.put('/api/folder-context',headers=OW,json={'root':self.rid,'folder':'20260701','species':['comkin1'],'location_id':'L2'})
+        self.assertEqual(r.status_code,200,r.text)
+        ctx=self.cat.detail(self.sha)['context'];self.assertEqual(ctx['basis'],'folder');self.assertEqual(ctx['candidates'][0]['code'],'comkin1');self.assertEqual(ctx['checklist']['id'],'S2')
+    def test_exif_orientation(self):
+        im=Image.new('RGB',(100,200),'blue');ex=im.getexif();ex[274]=6;p=self.p/'oriented.jpg';im.save(p,exif=ex);self.cat.scan(self.rid)
+        d=self.cat.detail(digest(p));self.assertEqual((d['width'],d['height']),(200,100))
+        with Image.open(self.cat.thumbnail(digest(p),400)) as pic:self.assertEqual(pic.size,(200,100));self.assertEqual(len(pic.getexif()),0)
+if __name__=='__main__':unittest.main()
