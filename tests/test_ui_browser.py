@@ -15,19 +15,29 @@ from urllib.parse import urlparse
 
 STATIC = Path(__file__).resolve().parents[1] / 'static'
 PHOTO = {'id':'a','captured':'2026-06-21 15:25:29','reviewed':0,'shared':0,'model':'fixture','blur_suggested':False,'job_state':'done','reviewable':True,'result_version':'v1','revision':0,
-         'boxes':[{'code':'blabul1','name':'紅嘴黑鵯','english':'Black Bulbul','short':'紅嘴','sci':'Hypsipetes leucocephalus','box':[.3,.25,.3,.4],'candidates':[{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','score':.7,'in_checklist':True,'global_rank':2},{'code':'dollarb1','name':'佛法僧','short':'佛法僧','score':.8,'in_checklist':False,'global_rank':1}]}]}
+         'boxes':[{'code':'blabul1','name':'紅嘴黑鵯','english':'Black Bulbul','short':'紅嘴','sci':'Hypsipetes leucocephalus','box':[.3,.25,.3,.4],'candidates':[{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','score':.7,'in_checklist':True,'global_rank':2},{'code':'dollarb1','name':'佛法僧','short':'佛法僧','score':.8,'in_checklist':False,'global_rank':1},{'code':'otherbird','name':'Lower outsider','score':.6,'in_checklist':False,'global_rank':3},{'code':'listed2','name':'Listed alternative','score':.5,'in_checklist':True} ]},{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','box':[.72,.15,.15,.2],'candidates':[]} ]}
 ROWS = [PHOTO,{**PHOTO,'id':'b','boxes':[],'reviewable':False},{**PHOTO,'id':'c','blur_suggested':True,'boxes':[],'reviewable':False}]
 CHECK = {'id':'S1','location':'Fixture park','start':'2026-06-21 15:10:00','end':'2026-06-21 15:34:00'}
 PICTURE = b'<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#557766"/></svg>'
+ORIGINAL = b'<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#557766"/></svg>'
 SCRIPT = r'''
 document.addEventListener('DOMContentLoaded',async()=>{
  const pause=()=>new Promise(r=>setTimeout(r,30));
- const ready=async(fn)=>{for(let i=0;i<80;i++){if(fn())return;await pause()}throw Error('Timed out')};
+ let waitCount=0;const ready=async(fn)=>{let step=++waitCount;for(let i=0;i<80;i++){if(fn())return;await pause()}throw Error('Timed out step '+step+' (zoom '+document.querySelector('#zoomLevel')?.textContent+' image '+document.querySelector('#imageStatus')?.textContent+' pos '+document.querySelector('#detailPosition')?.textContent+' toast '+document.querySelector('#toast')?.textContent+' busy '+detailBusy+' save '+saveBusy+' current '+current?.id+')')};
  const expect=(v,m)=>{if(!v)throw Error(m)};
  const q=s=>document.querySelector(s);
- const restoring=new URLSearchParams(location.search).get('photo')==='a';
+ const restoring=new URLSearchParams(location.search).get('photo')==='a',familyTest=new URLSearchParams(location.search).get('family_test')==='1';
  window.confirm=()=>true; // exercise explicitly synthetic actions only
  try{
+ if(familyTest){
+  await ready(()=>q('#grid .card')&&q('[data-folder-key="1:Bird/2026-06-21"]'));
+  expect(!q('#side').hidden&&q('#folderActions').hidden,'Family has read-only folder tree');
+  expect(q('#settings').hidden&&q('#trashBar').hidden,'Family admin actions hidden');
+  q('#grid .card').click();await ready(()=>q('#detail').open&&q('#bigPicture').complete&&q('#bigPicture').naturalWidth);
+  expect(q('#editControls').hidden&&q('#openOriginal').hidden&&!q('#shared'),'Family no write or original controls');
+  q('#zoomIn').click();expect(q('#zoomLevel').textContent==='150%','Family preview zoom');
+  document.body.setAttribute('data-ui-test','passed');return;
+ }
  if(restoring){
   await ready(()=>q('#detail').open&&q('#bigPicture').complete&&q('#bigPicture').naturalWidth);
   expect(q('#selection').textContent.includes('2026-06-21'),'Folder restored');
@@ -63,6 +73,30 @@ document.addEventListener('DOMContentLoaded',async()=>{
  expect(q('.candidate-choice a').href.endsWith('/species/dollarb1'),'Candidates sorted by raw score');
  expect(q('.candidate-choice.chosen a').href.endsWith('/species/blabul1'),'Checklist selection distinct from global rank');
  expect(q('.candidate-choice a')!==q('.candidate-choice button'),'Species link distinct from select button');
+ expect(!q('a[href$="/species/otherbird"]')&&q('a[href$="/species/listed2"]'),'Only higher outsiders and all checklist candidates shown');
+ expect(!q('#shared'),'Per-item sharing removed');
+ expect(q('#zoomLevel').textContent==='100%','Initial fit view');
+ q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'1',bubbles:true}));
+ await ready(()=>q('.rectangle.active-box')&&q('#zoomLevel').textContent!=='100%'&&q('#imageStatus').textContent.includes('Full resolution'));
+ expect(q('#bigPicture').naturalWidth===1600,'Original resolution fetched on zoom');
+ const stage=q('#imageStage'),wrap=q('#pictureWrap');let oldTransform=stage.style.transform,wr=wrap.getBoundingClientRect();wrap.setPointerCapture=()=>{};
+ wrap.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:5,clientX:wr.left+wr.width/2,clientY:wr.top+wr.height/2}));
+ wrap.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:5,clientX:wr.left+wr.width/2+25,clientY:wr.top+wr.height/2+20}));
+ wrap.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,button:0,pointerId:5,clientX:wr.left+wr.width/2+25,clientY:wr.top+wr.height/2+20}));
+ expect(stage.style.transform!==oldTransform,'Drag pans zoomed photo');
+ q('#zoomFit').click();expect(q('#zoomLevel').textContent==='100%','Reset fit');
+ let r=q('#overlay').getBoundingClientRect(),px=r.left+r.width*.45,py=r.top+r.height*.45;
+ wrap.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:6,clientX:px,clientY:py}));
+ wrap.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,button:0,pointerId:6,clientX:px,clientY:py}));
+ expect(q('#zoomLevel').textContent!=='100%','Clicking bird box zooms');
+ let clickZoom=viewZoom;wrap.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,deltaY:-100,clientX:px,clientY:py}));
+ expect(viewZoom>clickZoom,'Wheel zooms');
+ q('#zoomFit').click();
+ q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'2',bubbles:true}));
+ await ready(()=>q('#overlay .rectangle:nth-of-type(2).active-box'));
+ q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'Delete',bubbles:true}));
+ expect(q('#boxList').querySelectorAll('.boxrow').length===1,'Delete removes selected detection only');
+ q('#zoomFit').click();
  expect(getComputedStyle(q('#overlay')).pointerEvents==='none','Right-click hits image not overlay');
  expect(q('#openOriginal').textContent.includes('Open original'),'Open original action');
  expect(q('#detailPrev').disabled,'First photo cannot go back');
@@ -71,19 +105,33 @@ document.addEventListener('DOMContentLoaded',async()=>{
  expect(a.bottom<=b.top||a.top>=b.bottom||a.right<=b.left||a.left>=b.right,'Label is outside bird box');
  q('#toggleBoxes').click();expect(q('#overlay').classList.contains('hide-boxes'),'Toggle boxes');
  q('#toggleBoxes').click();
- q('#detailNext').click();await ready(()=>q('#detailPosition').textContent==='2 / 3');
- q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));await ready(()=>q('#detailPosition').textContent==='3 / 3');
+ q('#detailNext').click();await ready(()=>q('#detailPosition').textContent==='2 / 3'&&!q('#detailNext').disabled&&!q('#save').disabled);
+ q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));await ready(()=>q('#detailPosition').textContent==='3 / 3'&&!q('#detailPrev').disabled&&!q('#save').disabled);
  expect(q('#detailNext').disabled,'Last photo cannot go forward');
- q('#detailPrev').click();await ready(()=>q('#detailPosition').textContent==='2 / 3');
+ q('#detailPrev').click();await ready(()=>q('#detailPosition').textContent==='2 / 3'&&!q('#detailNext').disabled&&!q('#save').disabled);
  expect(q('#save').getBoundingClientRect().top<innerHeight,'Save is accessible near top');
- q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
- await ready(()=>q('#detailPosition').textContent==='3 / 3'&&q('#grid .card:nth-child(2)').classList.contains('reviewed-card'));
+ let requestsAfterSave=[],realFetch=window.fetch;
+ window.fetch=(url,...args)=>{if(String(url).startsWith('/api/photos?'))requestsAfterSave.push(q('#detail').open?q('#detailPosition').textContent:'closed');return realFetch(url,...args)};
+ document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+ expect(q('#save').textContent.includes('Saving')&&q('#editStatus').textContent.includes('Saving'),'Instant save feedback');
+ // Repeated shortcut while in-flight must not send a duplicate PUT.
+ document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+ await ready(()=>q('#editStatus').textContent.includes('Save failed'));
+ expect(q('#detailPosition').textContent==='2 / 3'&&q('#detail').open,'Failed save retains same photo');
+ requestsAfterSave.length=0;
+ document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+ await ready(()=>q('#detailPosition').textContent==='3 / 3'&&!q('#save').disabled&&q('#grid .card:nth-child(2)').classList.contains('reviewed-card'));
+ expect(!requestsAfterSave.some(v=>v==='2 / 3'),'Save advances before full gallery refresh');
  expect(new URLSearchParams(location.search).get('photo')==='c','Save advances immediately');
  q('#detail [data-close]').click();await ready(()=>!q('#detail').open);
  expect(q('#confirmSelected').textContent.includes('(1)'),'Bulk eligibility still excludes blur');
  q('#confirmSelected').click();
  await ready(()=>q('#grid .card').classList.contains('reviewed-card')&&q('#confirmSelected').disabled);
  expect(q('#grid .card:nth-child(3) .photo-check').checked,'Blurred selection preserved, not confirmed');
+ q('#grid .card:nth-child(3)').click();await ready(()=>q('#detail').open&&q('#detailPosition').textContent==='3 / 3'&&!q('#save').disabled);
+ document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+ await ready(()=>!q('#detail').open&&q('#grid .card:nth-child(3)').classList.contains('reviewed-card')&&!new URLSearchParams(location.search).get('photo'));
+ expect(!new URLSearchParams(location.search).get('photo'),'Final save closes detail');
  document.body.setAttribute('data-ui-test','passed');
  }catch(e){document.body.setAttribute('data-ui-test','failed:'+e.message)}
 });
@@ -101,8 +149,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return self.send((STATIC/name).read_bytes(),'application/javascript; charset=utf-8' if name.endswith('.js') else 'text/css; charset=utf-8')
         if path.startswith('/api/image/'):
             return self.send(PICTURE,'image/svg+xml')
+        if path.startswith('/api/original/'):
+            self.server.original_requests.append(path)
+            return self.send(ORIGINAL,'image/svg+xml')
         if path=='/api/status':
-            data={'role':'owner','jobs':{},'scan':{'state':'idle'},'roots':[{'id':1,'label':'Fixture'}]}
+            data={'role':'guest' if self.server.family else 'owner','family_all':self.server.family,'jobs':{},'scan':{'state':'idle'},'roots':[{'id':1,'label':'Fixture'}]}
         elif path=='/api/folders':
             data=[{'root':1,'folder':'Bird/2026-06-21','count':3}]
         elif path=='/api/photos':
@@ -122,6 +173,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def do_PUT(self):
         body=self.read_body()
         self.server.saves.append((self.path,body))
+        if self.path.endswith('/b') and sum(path.endswith('/b') for path,data in self.server.saves)==1:
+            return self.send(json.dumps({'detail':'Synthetic transient error'}).encode(),'application/json',status=503)
         row=next(r for r in self.server.rows if r['id']==self.path.rsplit('/',1)[1])
         row.update(reviewed=1,reviewable=False,revision=1,result_version='v2',boxes=body['boxes'])
         self.send(json.dumps(self.detail(row)).encode(),'application/json')
@@ -134,8 +187,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 row.update(reviewed=1,reviewable=False,revision=1,result_version='v2')
                 confirmed.append(row['id'])
         self.send(json.dumps({'confirmed':confirmed,'skipped':[]}).encode(),'application/json')
-    def send(self,payload,kind):
-        self.send_response(200)
+    def send(self,payload,kind,status=200):
+        self.send_response(status)
         self.send_header('Content-Type',kind)
         self.send_header('Content-Length',str(len(payload)))
         self.end_headers()
@@ -148,20 +201,27 @@ class BrowserTest(unittest.TestCase):
         t=threading.Thread(target=server.serve_forever,daemon=True)
         t.start()
         try:
-            for size,query in [('1365,768',''),('390,844',''),('1365,768','?root=1&folder=Bird%2F2026-06-21&page=1&min_birds=1&names=full&photo=a')]:
+            for size,query in [('1365,768',''),('390,844',''),('1365,768','?root=1&folder=Bird%2F2026-06-21&page=1&min_birds=1&names=full&photo=a'),('1365,768','?root=1&folder=Bird%2F2026-06-21&family_test=1')]:
                 with self.subTest(size=size,query=query),tempfile.TemporaryDirectory(prefix='bird-ui-') as profile:
                     server.rows=copy.deepcopy(ROWS)
                     server.saves=[]
                     server.confirmations=[]
+                    server.original_requests=[]
+                    server.family='family_test=1' in query
                     r=subprocess.run([os.environ['BIRD_TEST_BROWSER'],'--headless=new','--disable-gpu','--disable-extensions','--no-first-run','--no-default-browser-check','--user-data-dir='+profile,'--window-size='+size,'--virtual-time-budget=7000','--dump-dom',f'http://127.0.0.1:{server.server_port}/{query}'],capture_output=True,timeout=45)
                     html=r.stdout.decode('utf-8',errors='replace')
-                    self.assertIn('data-ui-test="passed"',html,(html[-4000:] or r.stderr.decode(errors='replace') or 'Browser did not emit a DOM'))
+                    self.assertTrue('data-ui-test="passed"' in html, (html.split('data-ui-test="',1)[1].split('"',1)[0] if 'data-ui-test="' in html else (r.stderr.decode(errors='replace') or 'Browser did not emit a DOM')))
                     if not query:
-                        self.assertEqual(len(server.saves),1)
-                        self.assertEqual(server.saves[0][0],'/api/photo/b')
+                        self.assertEqual(len(server.saves),3)
+                        self.assertEqual([row[0] for row in server.saves],['/api/photo/b','/api/photo/b','/api/photo/c'])
                         self.assertEqual(server.saves[0][1]['result_version'],'v1')
                         self.assertEqual(server.saves[0][1]['revision'],0)
                         self.assertEqual(server.confirmations,[('/api/photos/confirm',{'ids':['a'],'versions':{'a':'v1'}})])
+                        self.assertNotIn('shared',server.saves[0][1])
+                        self.assertEqual(server.original_requests,['/api/original/a'])
+                    else:
+                        self.assertEqual(server.original_requests,[])
+                        self.assertEqual(server.saves,[])
         finally:
             server.shutdown()
             server.server_close()
