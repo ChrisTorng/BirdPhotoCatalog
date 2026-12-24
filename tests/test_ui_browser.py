@@ -13,9 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 STATIC = Path(__file__).resolve().parents[1] / 'static'
-PHOTO = {'id':'a','captured':'2026-06-21 15:25:29','reviewed':0,'shared':0,'model':'fixture','blur_suggested':False,
-         'boxes':[{'code':'blabul1','name':'紅嘴黑鵯','english':'Black Bulbul','short':'紅嘴','sci':'Hypsipetes leucocephalus','box':[.3,.25,.3,.4],'candidates':[]}]}
-ROWS = [PHOTO,{**PHOTO,'id':'b','boxes':[]},{**PHOTO,'id':'c','blur_suggested':True,'boxes':[]}]
+PHOTO = {'id':'a','captured':'2026-06-21 15:25:29','reviewed':0,'shared':0,'model':'fixture','blur_suggested':False,'job_state':'done','reviewable':True,'result_version':'v1','revision':0,
+         'boxes':[{'code':'blabul1','name':'紅嘴黑鵯','english':'Black Bulbul','short':'紅嘴','sci':'Hypsipetes leucocephalus','box':[.3,.25,.3,.4],'candidates':[{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','score':.7,'in_checklist':True,'global_rank':2},{'code':'dollarb1','name':'佛法僧','short':'佛法僧','score':.8,'in_checklist':False,'global_rank':1}]}]}
+ROWS = [PHOTO,{**PHOTO,'id':'b','boxes':[],'reviewable':False},{**PHOTO,'id':'c','blur_suggested':True,'boxes':[],'reviewable':False}]
 CHECK = {'id':'S1','location':'Fixture park','start':'2026-06-21 15:10:00','end':'2026-06-21 15:34:00'}
 PICTURE = b'<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#557766"/></svg>'
 SCRIPT = r'''
@@ -26,16 +26,30 @@ document.addEventListener('DOMContentLoaded',async()=>{
  const q=s=>document.querySelector(s);
  try{
  await ready(()=>q('[data-folder-key="1:Bird/2026-06-21"]'));
+ expect(!q('#filterPanel').open,'Filters collapsed initially');
  q('[data-folder-key="1:Bird/2026-06-21"]').click();
  await ready(()=>q('#selection').textContent.includes('2026-06-21')&&q('#grid .card .muted')?.textContent.startsWith('15:25'));
+ expect(new URLSearchParams(location.search).get('folder')==='Bird/2026-06-21','Folder encoded in URL');
  expect(q('[data-folder-key="1:Bird/2026-06-21"]').getAttribute('aria-current')==='true','Folder highlight');
  expect(document.querySelectorAll('.photo-check:checked').length===1,'Only possible blur is selected');
  expect(q('.no-bird-badge'),'No-bird indicator is separate');
+ const original=q('#grid .card'),image=original.querySelector('img');
+ original.focus();original.dispatchEvent(new KeyboardEvent('keydown',{key:' ',bubbles:true}));
+ expect(original.querySelector('.photo-check').checked,'Space selects focused thumbnail');
+ expect(q('#confirmSelected').textContent.includes('(1)'),'Only reviewable selected item eligible');
+ await gallery({poll:true});expect(q('#grid .card')===original&&q('#grid .card img')===image,'Polling preserves existing image and card');
+ expect(document.activeElement===original,'Polling preserves thumbnail focus');
+ original.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));expect(document.activeElement===q('#grid .card:nth-child(2)'),'Arrow navigates thumbnails');
  q('#grid .card').click();
  await ready(()=>q('#detail').open&&q('#bigPicture').complete&&q('#bigPicture').naturalWidth);
  expect(q('#detailContext a').href.endsWith('/atlastw/checklist/S1'),'Checklist link');
- expect(q('#detailContext').textContent.includes('15:10:00 – 15:34:00'),'No second date on same-day checklist');
+ expect(q('#detailContext').textContent.includes('15:10 – 15:34'),'No seconds or second date on same-day checklist');
+ expect(new URLSearchParams(location.search).get('photo')==='a','Open photo encoded in URL');
+ expect(!q('#detailTitle').textContent.includes('15:25:29'),'No capture seconds');
  expect(q('#boxList a').href.endsWith('/species/blabul1'),'Species link');
+ expect(q('.candidate-choice a').href.endsWith('/species/dollarb1'),'Candidates sorted by raw score');
+ expect(q('.candidate-choice.chosen a').href.endsWith('/species/blabul1'),'Checklist selection distinct from global rank');
+ expect(q('.candidate-choice a')!==q('.candidate-choice button'),'Species link distinct from select button');
  expect(getComputedStyle(q('#overlay')).pointerEvents==='none','Right-click hits image not overlay');
  expect(q('#openOriginal').textContent.includes('Open original'),'Open original action');
  expect(q('#detailPrev').disabled,'First photo cannot go back');

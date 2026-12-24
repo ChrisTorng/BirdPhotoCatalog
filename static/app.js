@@ -13,9 +13,12 @@ if(uiLang==='en'){
 const $=s=>document.querySelector(s), el=(tag,text,cls)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};
 document.querySelector('#uiLanguage').value=uiLang;
 document.querySelector('#uiLanguage').onchange=e=>{localStorage.setItem('bird-ui-language',e.target.value);location.reload()};
-let selected=new Set(),seenSuggestions=new Set();
+let selected=new Set(),seenSuggestions=new Set(),autoSelected=new Set(),selectionInfo=new Map();
 const bi=(en,zh)=>uiLang==="en"?en:zh;
-let token=sessionStorage.getItem('bird-owner')||'',owner=false,root=null,folder='',page=0,more=false,visible=[],current=null,boxes=[],locations=[],albumVersion=0,timer,draw=false,dragStart=null,detailBusy=false,showBoxes=true,detailSnapshot='';
+let token=sessionStorage.getItem('bird-owner')||'',owner=false,root=null,folder='',page=0,more=false,visible=[],current=null,boxes=[],locations=[],albumVersion=0,timer,draw=false,dragStart=null,detailBusy=false,showBoxes=true,detailSnapshot='',galleryPending=false,detailSequence=0,activeImageId='',initializing=true,saveBusy=false;
+const bootParams=new URLSearchParams(location.search),detailCache=new Map(),imageCache=new Map();
+let appliedFilters=new URLSearchParams();
+const stripSeconds=s=>String(s||'').replace(/(\d{1,2}:\d{2}):\d{2}(?:\.\d+)?/g,'$1');
 const message=(t)=>{let n=$('#toast');n.textContent=t;n.style.display='block';clearTimeout(timer);timer=setTimeout(()=>n.style.display='none',6000)};
 async function api(path,opts={}){let headers={...opts.headers};if(token)headers.Authorization='Bearer '+token;if(opts.json){headers['Content-Type']='application/json';opts.body=JSON.stringify(opts.json)}let r=await fetch(path,{...opts,headers});if(!r.ok){let x;try{x=(await r.json()).detail}catch{}throw Error(typeof x==='string'?x:'HTTP '+r.status)}return r.json()}
 function run(fn){return async e=>{try{await fn(e)}catch(err){message(err.message)}}}
@@ -25,8 +28,8 @@ function names(b){if(!b.code&&!b.name)return t('未辨識');let pick=$('#birdNam
 function externalLink(text,url){let a=el('a',text);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a}
 function checklistURL(id){return /^S[0-9]+$/.test(id||'')?'https://ebird.org/atlastw/checklist/'+id:null}
 function speciesLink(b,label){return /^[a-z0-9]+$/i.test(b.code||'')?externalLink(label,'https://ebird.org/species/'+encodeURIComponent(b.code)):el('span',label)}
-function checklistRange(start,end){if(!start)return end||'?';if(!end)return start;return start+' – '+(start.slice(0,10)===end.slice(0,10)?end.slice(11):end)}
-function checklistLine(x){let line=el('p',undefined,'checklist-link');let url=checklistURL(x.id);line.append(url?externalLink(x.location||x.id,url):el('span',x.location||x.id));if(x.location_type==='hotspot'&&/^L[0-9]+$/.test(x.location_id||'')){line.append(document.createTextNode(' · '),externalLink(bi('Location','鳥點'),'https://ebird.org/hotspot/'+x.location_id))}let range=x.start?checklistRange(x.start,x.end):[x.date,x.time].filter(Boolean).join(' ');if(range)line.append(el('div',range,'muted'));return line}
+function checklistRange(start,end){if(!start)return stripSeconds(end||'?');if(!end)return stripSeconds(start);return stripSeconds(start+' – '+(start.slice(0,10)===end.slice(0,10)?end.slice(11):end))}
+function checklistLine(x){let line=el('p',undefined,'checklist-link');let url=checklistURL(x.id);line.append(url?externalLink(x.location||x.id,url):el('span',x.location||x.id));if(x.location_type==='hotspot'&&/^L[0-9]+$/.test(x.location_id||'')){line.append(document.createTextNode(' · '),externalLink(bi('Location','鳥點'),'https://ebird.org/hotspot/'+x.location_id))}let range=x.start?checklistRange(x.start,x.end):stripSeconds([x.date,x.time].filter(Boolean).join(' '));if(range)line.append(el('div',range,'muted'));return line}
 function safeClear(node){node.replaceChildren()}
 function button(t,fn){let b=el('button',t);b.type='button';b.addEventListener('click',run(fn));return b}
 async function status(){let data=await api('/api/status');owner=data.role==='owner';document.querySelectorAll('.owner-only').forEach(n=>n.hidden=!owner);$('#side').hidden=!owner;$('#settings').hidden=!owner;$('#login').textContent=owner?t('登出'):t('管理員登入');
@@ -35,44 +38,84 @@ $('#status').textContent=t('家人瀏覽 · 僅分享照片');return data}
 async function tree(){if(!owner)return;let [s,paths]=await Promise.all([api('/api/status'),api('/api/folders')]);let target=$('#tree');let openKeys=new Set([...target.querySelectorAll('details[open]')].map(n=>n.dataset.key));safeClear(target);
 for(let r of s.roots){let node=el('details');node.dataset.key=r.id+':.';node.open=true;let summary=el('summary');summary.append(folderButton(r.id,'.',r.label,r.label));node.append(summary);target.append(node);
 let map=new Map([['.',node]]);for(let row of paths.filter(x=>x.root===r.id)){if(row.folder==='.')continue;let parent='.',parts=row.folder.split('/');for(let part of parts){let key=parent==='.'?part:parent+'/'+part;if(!map.has(key)){let d=el('details'),sm=el('summary');let ct=paths.find(x=>x.root===r.id&&x.folder===key)?.count;d.dataset.key=r.id+':'+key;d.open=openKeys.has(d.dataset.key)||(root===r.id&&(folder===key||folder.startsWith(key+'/')));sm.append(folderButton(r.id,key,part+(ct?' ('+ct+')':''),r.label+' / '+key));d.append(sm);map.get(parent).append(d);map.set(key,d)}parent=key}}}highlightFolder()}
-function folderButton(r,f,title,label){let b=button(title,()=>selectFolder(r,f,label));b.dataset.folderKey=r+':'+f;return b}
-function highlightFolder(){for(let b of document.querySelectorAll('[data-folder-key],#all')){let active=b.id==='all'?root===null:b.dataset.folderKey===root+':'+folder;b.classList.toggle('selected',active);if(active)b.setAttribute('aria-current','true');else b.removeAttribute('aria-current')}}
-async function selectFolder(r,f,label){selected.clear();seenSuggestions.clear();root=r;folder=f;page=0;$('#selection').textContent=label;$('#folderActions').hidden=!r;highlightFolder();await gallery()}
-async function gallery(){let version=++albumVersion;let params=new URLSearchParams();let form=new FormData($('#filters'));for(let [k,v] of form.entries()){if(v&&v!=='0')params.set(k,v==='on'?'true':v)}if(root){params.set('root',root);params.set('folder',folder)}params.set('page',page);
-if(!owner){params.delete('location');params.delete('unreviewed')}
-let data=await api('/api/photos?'+params);if(version!==albumVersion)return;
-let grid=$('#grid');for(let img of grid.querySelectorAll('img')){observer.unobserve(img);if(img.dataset.url)URL.revokeObjectURL(img.dataset.url)}safeClear(grid);
-visible=data.items;more=data.more;
-if(owner)for(let p of visible){if(blurCandidate(p)&&!seenSuggestions.has(p.id)){selected.add(p.id);seenSuggestions.add(p.id)}}
-updateTrashBar();$('#prev').disabled=page===0;$('#next').disabled=!more;$('#pageInfo').textContent=t('第 ')+(page+1)+t(' 頁 · ')+visible.length+t(' 張');
-if(!visible.length)grid.append(el('p',owner?t('沒有符合條件的照片。請加入資料夾並掃描。'):t('目前沒有分享的照片。'),'muted'));
-for(let p of visible){let card=el('article',undefined,'card');card.tabIndex=0;let img=el('img');img.alt=t('照片');img.dataset.id=p.id;card.append(img);observer.observe(img);
-if(owner){
- let check=el('input');check.type='checkbox';check.checked=selected.has(p.id);check.className='photo-check';
- check.setAttribute('aria-label',bi('Select photo for removal','\u52fe\u9078\u5f85\u522a\u7167\u7247'));
- check.onclick=e=>e.stopPropagation();check.onkeydown=e=>e.stopPropagation();
- check.onchange=()=>{seenSuggestions.add(p.id);if(check.checked)selected.add(p.id);else selected.delete(p.id);updateTrashBar()};
- card.append(check);card.classList.toggle('photo-selected',check.checked);
- if(qualityReason(p))card.append(el('span',qualityReason(p),blurCandidate(p)?'blur-badge':'no-bird-badge'));
-}let info=el('div',undefined,'info');let counts={};for(let b of p.boxes)counts[names(b)]=(counts[names(b)]||0)+1;let title=Object.entries(counts).map(([n,c])=>n+(c>1?' ×'+c:'')).join('、')|| (p.model?t('未偵測到鳥'):t('尚未辨識'));info.append(el('strong',title),el('div',galleryTime(p.captured)+' · '+p.boxes.length+t(' 隻')+(owner?(p.reviewed?t(' · 已確認'):t(' · 待確認')):''),'muted'));card.append(info);card.onclick=run(()=>detail(p.id));card.onkeydown=e=>{if(e.key==='Enter'&&e.target===card)card.click()};grid.append(card)}}
-function galleryTime(captured){if(!captured)return t('未知日期');let day=folder.split('/').at(-1);return /^\d{4}-\d{2}-\d{2}$/.test(day)&&captured.startsWith(day)&&captured.length>10?captured.slice(11):captured}
+function folderButton(r,f,title,label){let b=button(title,()=>selectFolder(r,f,label));b.dataset.folderKey=r+':'+f;b.dataset.folderLabel=label;return b}
+function highlightFolder(){for(let b of document.querySelectorAll('[data-folder-key],#all')){let active=b.id==='all'?root===null:b.dataset.folderKey===root+':'+folder;b.classList.toggle('selected',active);if(active){b.setAttribute('aria-current','true');if(b.dataset.folderLabel)$('#selection').textContent=b.dataset.folderLabel}else b.removeAttribute('aria-current')}}
+function readFilters(){let p=new URLSearchParams();for(let [k,v] of new FormData($('#filters')).entries())if(v&&v!=='0'&&!(k==='match'&&v==='any'))p.set(k,v==='on'?'true':v);if(!owner){p.delete('location');p.delete('unreviewed')}return p}
+function filterParams(){let p=new URLSearchParams(appliedFilters);if(!owner){p.delete('location');p.delete('unreviewed')}return p}
+function persistURL(){if(initializing)return;let p=filterParams();if(owner&&root){p.set('root',root);p.set('folder',folder)}if(page)p.set('page',page);p.set('names',$('#birdNames').value);if($('#filterPanel').open)p.set('filters_open','1');if($('#detail').open&&current)p.set('photo',current.id);let url=location.pathname+(p.size?'?'+p:'')+location.hash;history.replaceState(null,'',url);updateFilterSummary()}
+function restoreFilters(p){for(let n of $('#filters').elements){if(!n.name)continue;let value=p.get(n.name);if(value!==null){if(n.type==='checkbox')n.checked=value==='true'||value==='on'||value==='1';else n.value=value}}
+if(['short','full','en'].includes(p.get('names')))$('#birdNames').value=p.get('names');
+appliedFilters=readFilters();$('#filterPanel').open=p.get('filters_open')==='1';updateFilterSummary()}
+function updateFilterSummary(){let count=filterParams().size;$('#filterSummary').textContent=bi('Filters','篩選')+(count?' ('+count+')':'')}
+$('#filterPanel').ontoggle=()=>persistURL();
+$('#gridHint').textContent=bi('Tab / arrows: move · Space: select · Enter: open','Tab／方向鍵：移動 · 空白鍵：勾選 · Enter：開啟');
+$('#detailHint').textContent=bi('← → / PgUp PgDn · Ctrl+Enter: save & next','← →／PageUp PageDown · Ctrl+Enter：儲存並下一張');
+function clearSelected(){selected.clear();seenSuggestions.clear();autoSelected.clear();selectionInfo.clear()}
+function setSelected(p,checked){seenSuggestions.add(p.id);autoSelected.delete(p.id);if(checked){selected.add(p.id);selectionInfo.set(p.id,p)}else{selected.delete(p.id);selectionInfo.delete(p.id)}updateTrashBar()}
+async function selectFolder(r,f,label){clearSelected();root=r;folder=f;page=0;$('#selection').textContent=label;$('#folderActions').hidden=!r;highlightFolder();await gallery()}
+function galleryTime(captured){if(!captured)return t('未知日期');let day=folder.split('/').at(-1);return stripSeconds(/^\d{4}-\d{2}-\d{2}$/.test(day)&&captured.startsWith(day)&&captured.length>10?captured.slice(11):captured)}
+function cardFingerprint(p){return JSON.stringify([p.boxes,p.model,p.reviewed,p.shared,p.blur_suggested,p.job_state,p.captured,p.result_version,p.reviewable])}
+function confirmable(p){return p?.reviewable===true&&typeof p.result_version==='string'&&!p.reviewed&&!!p.model&&!p.blur_suggested&&p.boxes?.length>0&&p.boxes.every(b=>!!b.code&&!b.uncertain)&&!['pending','running','failed'].includes(p.job_state)}
+function statusText(p){if(p.job_state==='pending')return bi('Queued','排隊中');if(p.job_state==='running')return bi('Identifying…','辨識中…');if(p.job_state==='failed')return bi('Failed','辨識失敗');if(p.reviewed)return bi('✓ Reviewed','✓ 已確認');if(p.model&&p.boxes?.some(b=>b.uncertain||!b.code))return bi('Uncertain · review','不確定 · 待確認');if(p.model)return bi('Unreviewed','待確認');return bi('Not identified','尚未辨識')}
+function createCard(p){let card=el('article',undefined,'card');card.dataset.photoId=p.id;card.tabIndex=0;let img=el('img');img.alt=t('照片');img.dataset.id=p.id;card.append(img);
+if(p.width&&p.height){img.width=p.width;img.height=p.height}
+if(owner){let check=el('input');check.type='checkbox';check.tabIndex=-1;check.className='photo-check';check.setAttribute('aria-label',bi('Select photo','勾選照片'));check.onclick=e=>e.stopPropagation();check.onkeydown=e=>e.stopPropagation();check.onchange=()=>setSelected(card.photo,check.checked);card.append(check)}
+let badge=el('span',undefined,'quality-badge');badge.hidden=true;card.append(badge);
+let info=el('div',undefined,'info');info.append(el('strong'),el('div',undefined,'muted photo-time'),el('div',undefined,'job-state'));card.append(info);
+card.onclick=run(()=>openDetail(card.photo.id));card.onkeydown=run(async e=>{
+ if(e.target!==card)return;
+ if(e.key==='Enter'){e.preventDefault();await openDetail(card.photo.id);return}
+ if((e.key===' '||e.key==='Spacebar')&&owner){e.preventDefault();setSelected(card.photo,!selected.has(card.photo.id));return}
+ let cols=Math.max(1,getComputedStyle($('#grid')).gridTemplateColumns.split(' ').length);
+ let delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-cols,ArrowDown:cols}[e.key];if(delta!==undefined){e.preventDefault();let cards=[...$('#grid').querySelectorAll('.card')],next=cards[cards.indexOf(card)+delta];next?.focus()}
+});
+return card}
+function updateCard(card,p){let old=card.photo;card.photo=p;if(selected.has(p.id))selectionInfo.set(p.id,p);let display=folder+'|'+$('#birdNames').value+'|'+owner;if(old&&cardFingerprint(old)===cardFingerprint(p)&&card.dataset.display===display)return;card.dataset.display=display;let title=card.querySelector('strong'),time=card.querySelector('.photo-time'),st=card.querySelector('.job-state');
+if(owner){let check=card.querySelector('.photo-check');check.checked=selected.has(p.id);card.classList.toggle('photo-selected',check.checked)}
+let badge=card.querySelector('.quality-badge'),reason=owner?qualityReason(p):'';badge.hidden=!reason;badge.textContent=reason;badge.className='quality-badge '+(blurCandidate(p)?'blur-badge':'no-bird-badge');
+let counts={};for(let b of p.boxes)counts[names(b)]=(counts[names(b)]||0)+1;let text=Object.entries(counts).map(([n,c])=>n+(c>1?' ×'+c:'')).join('、')||(p.model?t('未偵測到鳥'):t('尚未辨識'));
+if(title.textContent!==text)title.textContent=text;time.textContent=galleryTime(p.captured)+' · '+p.boxes.length+t(' 隻');st.hidden=!owner;st.textContent=owner?statusText(p):'';st.className='job-state state-'+(p.reviewed?'reviewed':p.job_state||'idle');card.classList.toggle('reviewed-card',!!p.reviewed);card.setAttribute('aria-label',[text,time.textContent,st.textContent].filter(Boolean).join(' · '));
+if(old&&cardFingerprint(old)!==cardFingerprint(p))detailCache.delete(p.id)
+}
+function reconcileGrid(rows){let grid=$('#grid'),cards=new Map([...grid.querySelectorAll('.card')].map(n=>[n.dataset.photoId,n])),keep=new Set(rows.map(p=>p.id));let focused=document.activeElement?.closest?.('.card')?.dataset.photoId;
+for(let [id,card] of cards)if(!keep.has(id)||!!card.querySelector('.photo-check')!==owner){let img=card.querySelector('img');observer.unobserve(img);if(img.dataset.url)URL.revokeObjectURL(img.dataset.url);detailCache.delete(id);card.remove();cards.delete(id)}
+grid.querySelector('.empty-grid')?.remove();
+for(let [i,p] of rows.entries()){let card=cards.get(p.id),fresh=!card;if(fresh)card=createCard(p);if(grid.children[i]!==card)grid.insertBefore(card,grid.children[i]||null);updateCard(card,p);if(fresh)observer.observe(card.querySelector('img'))}
+if(!rows.length)grid.append(el('p',owner?t('沒有符合條件的照片。請加入資料夾並掃描。'):t('目前沒有分享的照片。'),'muted empty-grid'));
+if(focused&&document.activeElement?.dataset.photoId!==focused)cards.get(focused)?.focus({preventScroll:true})
+}
+async function gallery({poll=false}={}){if(poll&&galleryPending)return;let version=++albumVersion;galleryPending=true;let params=filterParams();if(root&&owner){params.set('root',root);params.set('folder',folder)}params.set('page',page);
+try{let data=await api('/api/photos?'+params);if(version!==albumVersion)return;let oldCurrent=visible.find(p=>p.id===current?.id);visible=data.items;more=data.more;
+if(owner)for(let p of visible){if(!blurCandidate(p)&&autoSelected.has(p.id)){selected.delete(p.id);selectionInfo.delete(p.id);autoSelected.delete(p.id)}if(blurCandidate(p)&&!seenSuggestions.has(p.id)){selected.add(p.id);autoSelected.add(p.id);selectionInfo.set(p.id,p);seenSuggestions.add(p.id)}}
+reconcileGrid(visible);updateTrashBar();$('#prev').disabled=page===0;$('#next').disabled=!more;$('#pageInfo').textContent=t('第 ')+(page+1)+t(' 頁 · ')+visible.length+t(' 張');persistURL();
+if(poll&&current&&$('#detail').open&&!detailBusy&&!saveBusy&&editState()===detailSnapshot){let next=visible.find(p=>p.id===current.id);if(next&&oldCurrent&&cardFingerprint(next)!==cardFingerprint(oldCurrent))await detail(current.id)}
+}finally{if(version===albumVersion)galleryPending=false}}
 async function fetchLocations(){let data=await api('/api/locations');locations=data.locations;for(let s of [$('#filters [name=location]'),$('#aliasForm select'),$('#folderForm select')]){let old=s.value;s.replaceChildren(el('option',t('全部 / 自動')));s.firstChild.value='';for(let l of locations){let o=el('option',l.location);o.value=l.location_id;s.append(o)}s.value=old}$('#aliases').textContent=data.aliases.map(a=>a.alias+' → '+(locations.find(l=>l.location_id===a.location_id)?.location||a.location_id)).join('；')}
 function editState(){return JSON.stringify({boxes,shared:$('#shared').checked,checklist:$('#checklist').value})}
 function canLeaveDetail(){return !owner||editState()===detailSnapshot||confirm(bi('Discard unsaved review changes?','捨棄尚未儲存的確認修改？'))}
-function updateDetailNav(){let i=visible.findIndex(p=>p.id===current?.id);$('#detailPosition').textContent=i>=0?(i+1)+' / '+visible.length:'';$('#detailPrev').disabled=detailBusy||i<0||(i===0&&page===0);$('#detailNext').disabled=detailBusy||i<0||(i===visible.length-1&&!more)}
-async function navigateDetail(delta){if(detailBusy||!current||!canLeaveDetail())return;let i=visible.findIndex(p=>p.id===current.id);if(i<0)return;detailBusy=true;updateDetailNav();try{let n=i+delta;if(n<0&&page>0){page--;await gallery();n=visible.length-1}else if(n>=visible.length&&more){page++;await gallery();n=0}if(visible[n])await detail(visible[n].id)}finally{detailBusy=false;updateDetailNav()}}
+function trimDetailCache(){while(detailCache.size>7)detailCache.delete(detailCache.keys().next().value)}
+function getCachedDetail(id){if(detailCache.has(id)){let value=detailCache.get(id);detailCache.delete(id);detailCache.set(id,value);return value}let p=api('/api/photo/'+id).catch(e=>{if(detailCache.get(id)===p)detailCache.delete(id);throw e});detailCache.set(id,p);trimDetailCache();return p}
+function trimImageCache(){while(imageCache.size>7){let id=[...imageCache.keys()].find(k=>k!==activeImageId);if(!id)return;let entry=imageCache.get(id);imageCache.delete(id);if(entry.url)URL.revokeObjectURL(entry.url)}}
+async function getCachedImage(id){let entry=imageCache.get(id);if(entry){imageCache.delete(id);imageCache.set(id,entry);return entry.promise}
+entry={};entry.promise=(async()=>{try{let r=await fetch('/api/image/'+id+'?size=1600',{headers:token?{Authorization:'Bearer '+token}:{}});if(!r.ok)throw Error(t('圖片離線'));let url=URL.createObjectURL(await r.blob());if(imageCache.get(id)!==entry){URL.revokeObjectURL(url);throw Error('Image cache changed')}entry.url=url;let img=new Image();img.src=url;await img.decode();return {url,ratio:img.naturalWidth/img.naturalHeight}}
+catch(e){if(imageCache.get(id)===entry)imageCache.delete(id);if(entry.url)URL.revokeObjectURL(entry.url);throw e}})();imageCache.set(id,entry);trimImageCache();return entry.promise}
+function clearCaches(){detailSequence++;detailCache.clear();for(let entry of imageCache.values())if(entry.url)URL.revokeObjectURL(entry.url);imageCache.clear();activeImageId=''}
+function preloadNeighbors(id){let i=visible.findIndex(p=>p.id===id);if(i<0)return;for(let n of [i+1,i-1])if(visible[n]){let key=visible[n].id;getCachedDetail(key).catch(()=>{});getCachedImage(key).catch(()=>{})}}
+function updateDetailNav(){let i=visible.findIndex(p=>p.id===current?.id);$('#detailPosition').textContent=i>=0?(i+1)+' / '+visible.length:'';$('#detailPrev').disabled=detailBusy||saveBusy||i<0||(i===0&&page===0);$('#detailNext').disabled=detailBusy||saveBusy||i<0||(i===visible.length-1&&!more);$('#save').disabled=detailBusy||saveBusy||!owner}
+async function openDetail(id){if(detailBusy||saveBusy)return;detailBusy=true;try{await detail(id)}finally{detailBusy=false;updateDetailNav()}}
+async function navigateDetail(delta){if(detailBusy||saveBusy||!current||!canLeaveDetail())return;let i=visible.findIndex(p=>p.id===current.id);if(i<0)return;detailBusy=true;updateDetailNav();try{let n=i+delta;if(n<0&&page>0){page--;await gallery();n=visible.length-1}else if(n>=visible.length&&more){page++;await gallery();n=0}if(visible[n])await detail(visible[n].id)}finally{detailBusy=false;updateDetailNav()}}
 $('#detailPrev').textContent=bi('← Previous','← 上一張');$('#detailNext').textContent=bi('Next →','下一張 →');
 $('#detailPrev').onclick=run(()=>navigateDetail(-1));$('#detailNext').onclick=run(()=>navigateDetail(1));
-$('#detail').addEventListener('keydown',run(async e=>{if(e.altKey||e.ctrlKey||e.metaKey||(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName)||e.target.isContentEditable))return;if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();await navigateDetail(e.key==='ArrowLeft'?-1:1)}}));
-$('#detail').addEventListener('cancel',e=>{if(!canLeaveDetail())e.preventDefault()});
-$('#detail').addEventListener('close',()=>{let img=$('#bigPicture');img.dataset.id='';if(img.dataset.url){URL.revokeObjectURL(img.dataset.url);delete img.dataset.url}img.removeAttribute('src')});
-
+$('#detail').addEventListener('keydown',run(async e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&owner){e.preventDefault();await saveAndNext();return}
+if(e.altKey||e.ctrlKey||e.metaKey||(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName)||e.target.isContentEditable))return;if(['ArrowLeft','ArrowRight','PageUp','PageDown'].includes(e.key)){e.preventDefault();await navigateDetail(['ArrowLeft','PageUp'].includes(e.key)?-1:1)}}));
+$('#detail').addEventListener('cancel',e=>{if(saveBusy||!canLeaveDetail())e.preventDefault()});
+$('#detail').addEventListener('close',()=>{detailSequence++;let id=current?.id;activeImageId='';$('#bigPicture').removeAttribute('src');persistURL();[...$('#grid').querySelectorAll('.card')].find(c=>c.dataset.photoId===id)?.focus()});
 function updateOverlay(){let n=$('#overlay');n.classList.toggle('drawing',draw);n.classList.toggle('hide-boxes',!showBoxes&&!draw);$('#toggleBoxes').textContent=showBoxes?bi('Hide boxes','隱藏鳥框'):bi('Show boxes','顯示鳥框');$('#toggleBoxes').setAttribute('aria-pressed',String(showBoxes))}
 $('#toggleBoxes').onclick=()=>{showBoxes=!showBoxes;updateOverlay()};
 $('#openOriginal').textContent=bi('Open original ↗','另開原圖 ↗');
 $('#openOriginal').onclick=run(async()=>{if(!current||!owner)return;let w=window.open('about:blank','_blank');if(!w)throw Error(bi('Allow pop-ups to open the original.','請允許彈出視窗以開啟原圖。'));w.opener=null;try{let r=await fetch('/api/original/'+encodeURIComponent(current.id),{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw Error(t('圖片離線'));let u=URL.createObjectURL(await r.blob());if(w.closed){URL.revokeObjectURL(u);return}w.location.replace(u);let poll=setInterval(()=>{if(w.closed){clearInterval(poll);URL.revokeObjectURL(u)}},30000)}catch(e){w.close();throw e}});
 $('#metadataSummary').textContent=bi('File and model details','檔案與模型資訊');
-async function detail(id){current=await api('/api/photo/'+id);boxes=structuredClone(current.boxes);draw=false;dragStart=null;$('#drawHelp').textContent='';updateOverlay();$('#detailTitle').textContent=t('照片 · ')+(current.captured||'');$('#editControls').hidden=!owner;$('#metadataDetails').hidden=!owner;$('#metadataDetails').open=false;$('#detailContext').replaceChildren();
+async function detail(id){let sequence=++detailSequence;let dataPromise=getCachedDetail(id),imagePromise=getCachedImage(id).catch(e=>({error:e.message}));let [data,image]=await Promise.all([dataPromise,imagePromise]);if(sequence!==detailSequence)return;current=data;activeImageId=id;boxes=structuredClone(current.boxes);draw=false;dragStart=null;$('#drawHelp').textContent='';updateOverlay();$('#detailTitle').textContent=t('照片 · ')+stripSeconds(current.captured);$('#editControls').hidden=!owner;$('#metadataDetails').hidden=!owner;$('#metadataDetails').open=false;$('#detailContext').replaceChildren();$('#detailReview').hidden=!owner;$('#detailReview').textContent=statusText({...current,job_state:current.job?.state});$('#detailReview').classList.toggle('reviewed',!!current.reviewed);
 let meta=$('#detailMeta'),context=$('#detailContext');safeClear(meta);
 context.append(el('p',boxes.length+t(' 個偵測／人工鳥框'),'muted'));
 if(owner){meta.append(el('p',(current.paths||[]).filter(p=>p.available!==0).map(p=>p.path).join('；'),'muted'),el('p',t('模型：')+(current.model||t('未辨識')),'muted'));
@@ -82,12 +125,12 @@ context.append(el('p',t('候選依據：')+({folder:t('資料夾鳥種'),checkli
 if(c.candidates?.length){let p=el('p',undefined,'scope-species');c.candidates.forEach((taxon,i)=>{if(i)p.append(document.createTextNode('、'));p.append(speciesLink(taxon,names(taxon)))});context.append(p)}
 else if(seen.size)context.append(el('p',bi('Checklist species unavailable; global results need review.','尚未取得鳥單鳥種；全球辨識結果需人工確認。'),'warning'));
 if(current.job?.error)context.append(el('p',current.job.error,'warning'));
-let s=$('#checklist');s.replaceChildren(el('option',t('自動配對／尚未指定')));s.firstChild.value='';for(let x of [...(c.matches||[]),...(c.checklist?[c.checklist]:[])])if(![...s.options].some(o=>o.value===x.id)){let o=el('option',x.date+' '+x.time+' '+x.location);o.value=x.id;s.append(o)}s.value=current.checklist||'';$('#shared').checked=!!current.shared;$('#editStatus').textContent=''}
-detailSnapshot=editState();let img=$('#bigPicture');img.alt=t('照片');img.removeAttribute('src');$('#imageStatus').textContent='';let ratio=current.width>0&&current.height>0?current.width/current.height:4/3;$('#detail').style.setProperty('--image-ratio',String(ratio));if(!$('#detail').open)$('#detail').showModal();$('.detail-info').scrollTop=0;updateDetailNav();renderBoxes();await loadImage(img,id,1600)}
+let s=$('#checklist');s.replaceChildren(el('option',t('自動配對／尚未指定')));s.firstChild.value='';for(let x of [...(c.matches||[]),...(c.checklist?[c.checklist]:[])])if(![...s.options].some(o=>o.value===x.id)){let o=el('option',stripSeconds(x.date+' '+x.time)+' '+x.location);o.value=x.id;s.append(o)}s.value=current.checklist||'';$('#shared').checked=!!current.shared;$('#editStatus').textContent=''}
+detailSnapshot=editState();let img=$('#bigPicture');img.alt=t('照片');$('#imageStatus').textContent=image.error||'';let ratio=image.ratio||(current.width>0&&current.height>0?current.width/current.height:4/3);$('#detail').style.setProperty('--image-ratio',String(ratio));if(image.url)img.src=image.url;else img.removeAttribute('src');if(!$('#detail').open)$('#detail').showModal();$('.detail-info').scrollTop=0;updateDetailNav();renderBoxes();persistURL();preloadNeighbors(id)}
 function renderBoxes(){let list=$('#boxList'),over=$('#overlay');safeClear(list);safeClear(over);
-boxes.forEach((b,i)=>{let rec=el('div',undefined,'rectangle');let [x,y,w,h]=b.box;Object.assign(rec.style,{left:(x*100)+'%',top:(y*100)+'%',width:(w*100)+'%',height:(h*100)+'%'});let label=el('span',(i+1)+' '+names(b),'box-label');over.append(rec,label);let row=el('div',undefined,'boxrow');let title=el('strong');title.append(document.createTextNode((i+1)+'. '),speciesLink(b,names(b)));row.append(title,el('div',b.detection!=null?t('偵測分數 ')+b.detection.toFixed(2)+(b.score!=null?t(' · 相似度 ')+b.score.toFixed(3):''):t('人工標註'),'muted'));
-if(owner){let candidates=el('div',undefined,'candidate');for(let c of (b.candidates||[])){candidates.append(button((c.name||c.code)+' '+Number(c.score).toFixed(3),()=>{Object.assign(b,{code:c.code,name:c.name,english:c.english,short:c.short||c.name,sci:c.sci,score:c.score});renderBoxes()}))}row.append(candidates);if(b.outside){let suggestion=el('p',t('鳥單外建議：'),'warning');suggestion.append(speciesLink(b.outside,names(b.outside)),document.createTextNode(t(' · 差 ')+Number(b.outside.gap).toFixed(3)+' · '+bi('Review required','需人工確認')));row.append(suggestion)}let inp=el('input');inp.placeholder=t('輸入鳥名／代碼查詢後選取');let results=el('div',undefined,'candidate');inp.oninput=debounce(run(async()=>{let q=inp.value;if(!q.trim()){safeClear(results);return}let rows=await api('/api/taxa?q='+encodeURIComponent(q));if(inp.value!==q)return;safeClear(results);for(let t of rows)results.append(button(t.short+'（'+t.name+'）',()=>{Object.assign(b,{code:t.code,name:t.name,english:t.english,short:t.short,sci:t.sci});renderBoxes()}))}),250);
-row.append(inp,results,button(t('未辨識'),()=>{Object.assign(b,{code:null,name:null,english:null,short:t('未辨識'),sci:null});renderBoxes()}),button(t('移除框'),()=>{boxes.splice(i,1);renderBoxes()}))}list.append(row)});layoutLabels()}
+boxes.forEach((b,i)=>{let rec=el('div',undefined,'rectangle');let [x,y,w,h]=b.box;Object.assign(rec.style,{left:(x*100)+'%',top:(y*100)+'%',width:(w*100)+'%',height:(h*100)+'%'});let label=el('span',(i+1)+' '+names(b),'box-label');over.append(rec,label);let row=el('div',undefined,'boxrow');let title=el('strong');title.append(document.createTextNode((i+1)+'. '),speciesLink(b,names(b)));row.append(title,el('div',b.detection!=null?t('偵測分數 ')+b.detection.toFixed(2)+(b.score!=null?t(' · 相似度 ')+b.score.toFixed(3):''):t('人工標註'),'muted'));if(b.uncertain)row.append(el('small',bi('Uncertain · manual review','不確定 · 請人工確認'),'warning'));
+if(owner){let candidates=el('div',undefined,'candidate');for(let c of [...(b.candidates||[])].sort((a,b)=>Number(b.score??-1)-Number(a.score??-1))){let row=el('span',undefined,'candidate-choice');let chosen=b.code===c.code,choose=button(chosen?'✓':'○',()=>{Object.assign(b,{code:c.code,name:c.name,english:c.english,short:c.short||c.name,sci:c.sci,score:c.score,uncertain:false});renderBoxes()});choose.title=bi('Select this species','選取此鳥種');choose.setAttribute('aria-label',choose.title+' '+names(c));choose.setAttribute('aria-pressed',String(chosen));row.classList.toggle('chosen',chosen);row.append(choose,speciesLink(c,names(c)),el('small',c.score!=null&&Number.isFinite(Number(c.score))?Number(c.score).toFixed(3):''));if(Number.isInteger(c.global_rank))row.append(el('small',bi('Global #','全球 #')+c.global_rank,'global-rank'));if(c.in_checklist===true)row.append(el('small',bi('Checklist','鳥單'),'checklist-tag'));else if(c.in_checklist===false)row.append(el('small',bi('Outside','鳥單外'),'outside-tag'));candidates.append(row)}row.append(candidates);if(b.outside){let suggestion=el('p',t('鳥單外建議：'),'warning');suggestion.append(speciesLink(b.outside,names(b.outside)),document.createTextNode(t(' · 差 ')+Number(b.outside.gap).toFixed(3)+' · '+bi('Review required','需人工確認')));row.append(suggestion)}let inp=el('input');inp.placeholder=t('輸入鳥名／代碼查詢後選取');let results=el('div',undefined,'candidate');inp.oninput=debounce(run(async()=>{let q=inp.value;if(!q.trim()){safeClear(results);return}let rows=await api('/api/taxa?q='+encodeURIComponent(q));if(inp.value!==q)return;safeClear(results);for(let t of rows)results.append(button(t.short+'（'+t.name+'）',()=>{Object.assign(b,{code:t.code,name:t.name,english:t.english,short:t.short,sci:t.sci,uncertain:false});renderBoxes()}))}),250);
+row.append(inp,results,button(t('未辨識'),()=>{Object.assign(b,{code:null,name:null,english:null,short:t('未辨識'),sci:null,uncertain:true});renderBoxes()}),button(t('移除框'),()=>{boxes.splice(i,1);renderBoxes()}))}list.append(row)});layoutLabels()}
 function layoutLabels(){
  const over=$('#overlay'),w=over.clientWidth,h=over.clientHeight;
  const rects=boxes.map(b=>({x:b.box[0]*w,y:b.box[1]*h,w:b.box[2]*w,h:b.box[3]*h})),used=[];
@@ -113,30 +156,31 @@ function qualityReason(p){
    return bi('No bird detected','\u672a\u5075\u6e2c\u5230\u9ce5');
  return '';
 }
-function updateTrashBar(){
- if(!owner)return;
- $('#selectBlur').textContent=bi('Select possible blur','勾選可能模糊');
- $('#selectPage').textContent=bi('Select page','\u52fe\u9078\u672c\u9801');
- $('#clearSelection').textContent=bi('Clear selection','\u53d6\u6d88\u52fe\u9078');
- $('#trashSelected').textContent=bi('Move to trash','\u79fb\u81f3\u5783\u573e\u5340')+' ('+selected.size+')';
- $('#trashSelected').disabled=!selected.size;
- for(let card of $('#grid').querySelectorAll('.card')){let c=card.querySelector('.photo-check');if(c)card.classList.toggle('photo-selected',c.checked)}
+function selectedConfirmable(){return [...selected].filter(id=>confirmable(selectionInfo.get(id)))}
+function updateTrashBar(){if(!owner)return;
+ $('#selectBlur').textContent=bi('Select possible blur','勾選可能模糊');$('#selectPage').textContent=bi('Select page','勾選本頁');$('#clearSelection').textContent=bi('Clear selection','取消勾選');
+ $('#trashSelected').textContent=bi('Move to trash','移至垃圾區')+' ('+selected.size+')';$('#trashSelected').disabled=!selected.size;
+ let good=selectedConfirmable().length;$('#confirmSelected').textContent=bi('Confirm selected','確認所選')+' ('+good+')';$('#confirmSelected').disabled=!good;
+ $('#identifySelected').textContent=bi('Identify selected','辨識所選')+' ('+selected.size+')';$('#identifySelected').disabled=!selected.size;
+ for(let card of $('#grid').querySelectorAll('.card')){let c=card.querySelector('.photo-check');if(c){c.checked=selected.has(card.dataset.photoId);card.classList.toggle('photo-selected',c.checked)}}
 }
-$('#selectBlur').onclick=run(async()=>{for(let p of visible)if(blurCandidate(p))selected.add(p.id);await gallery()});
-$('#selectPage').onclick=run(async()=>{for(let p of visible)selected.add(p.id);await gallery()});
-$('#clearSelection').onclick=run(async()=>{selected.clear();await gallery()});
+$('#selectBlur').onclick=()=>{for(let p of visible)if(blurCandidate(p)){selected.add(p.id);autoSelected.delete(p.id);selectionInfo.set(p.id,p);seenSuggestions.add(p.id)}updateTrashBar()};
+$('#selectPage').onclick=()=>{for(let p of visible){selected.add(p.id);autoSelected.delete(p.id);selectionInfo.set(p.id,p);seenSuggestions.add(p.id)}updateTrashBar()};
+$('#clearSelection').onclick=()=>{selected.clear();autoSelected.clear();selectionInfo.clear();updateTrashBar()};
+$('#confirmSelected').onclick=run(async()=>{let ids=selectedConfirmable();if(!ids.length||!confirm(bi('Confirm '+ids.length+' identified, non-blurry photos? Unknown, unprocessed and blurry photos are excluded.','確認 '+ids.length+' 張已辨識且非模糊照片？未辨識、未處理及模糊照片不包含在內。')))return;let result=await api('/api/photos/confirm',{method:'POST',json:{ids,versions:Object.fromEntries(ids.map(id=>[id,selectionInfo.get(id).result_version]))}});let done=Array.isArray(result.confirmed)?result.confirmed:[];for(let id of done){selected.delete(id);autoSelected.delete(id);selectionInfo.delete(id);detailCache.delete(id)}message(bi('Confirmed: ','已確認：')+done.length+(result.skipped?.length?'\n'+bi('Skipped: ','略過：')+result.skipped.length+' · '+result.skipped.map(x=>x.reason).filter(Boolean).join('; '):''));await gallery()});
+$('#identifySelected').onclick=run(()=>queue([...selected]));
 $('#trashSelected').onclick=run(async()=>{
  let ids=[...selected];if(!ids.length||!confirm(bi('Move '+ids.length+' selected original photos to the recoverable trash folder?', '\u5c07 '+ids.length+' \u5f35\u52fe\u9078\u7684\u539f\u5716\u79fb\u81f3\u53ef\u5fa9\u539f\u5783\u573e\u5340\uff1f')))return;
  let r=await api('/api/photos/trash',{method:'POST',json:{ids,confirm:'MOVE SELECTED TO TRASH'}});
- for(let id of r.moved)selected.delete(id);
+ for(let id of r.moved){selected.delete(id);autoSelected.delete(id);selectionInfo.delete(id);detailCache.delete(id)}
  message(bi('Moved: ','\u5df2\u79fb\u52d5\uff1a')+r.moved.length+(r.skipped.length?'\n'+r.skipped.map(x=>x.reason).join('\n'):''));
  await tree();await gallery();
 });
 function debounce(fn,ms){let t;return(...a)=>{clearTimeout(t);t=setTimeout(()=>fn(...a),ms)}}
-$('#login').onclick=run(async()=>{if(owner){token='';selected.clear();seenSuggestions.clear();sessionStorage.removeItem('bird-owner');root=null;folder='';page=0;$('#selection').textContent=t('全部照片')}else{let entered=prompt(t('輸入伺服器顯示的管理員金鑰'));if(!entered)return;token=entered.trim();try{let s=await api('/api/status');if(s.role!=='owner')throw Error(t('不是管理員金鑰'));sessionStorage.setItem('bird-owner',token)}catch(e){token='';throw e}}await refresh()});
-$('#settings').onclick=run(async()=>{await fetchLocations();$('#manager').showModal()});document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{let d=b.closest('dialog');if(d.id!=='detail'||canLeaveDetail())d.close()});
+$('#login').onclick=run(async()=>{if(owner){token='';clearSelected();clearCaches();sessionStorage.removeItem('bird-owner');root=null;folder='';page=0;$('#selection').textContent=t('全部照片')}else{let entered=prompt(t('輸入伺服器顯示的管理員金鑰'));if(!entered)return;token=entered.trim();try{let s=await api('/api/status');if(s.role!=='owner')throw Error(t('不是管理員金鑰'));sessionStorage.setItem('bird-owner',token)}catch(e){token='';throw e}}await refresh()});
+$('#settings').onclick=run(async()=>{await fetchLocations();$('#manager').showModal()});document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{let d=b.closest('dialog');if(d.id!=='detail'||!saveBusy&&canLeaveDetail())d.close()});
 $('#all').onclick=run(()=>selectFolder(null,'',t('全部照片')));
-$('#filters').onsubmit=run(async e=>{e.preventDefault();page=0;await gallery()});$('#filters').onreset=()=>setTimeout(run(async()=>{page=0;await gallery()}),0);
+$('#filters').onsubmit=run(async e=>{e.preventDefault();appliedFilters=readFilters();page=0;await gallery()});$('#filters').onreset=()=>{let namesMode=$('#birdNames').value;setTimeout(run(async()=>{$('#birdNames').value=namesMode;appliedFilters=readFilters();page=0;await gallery()}),0)};
 $('#prev').onclick=run(async()=>{if(page)page--;await gallery()});$('#next').onclick=run(async()=>{if(more)page++;await gallery()});$('#birdNames').value=localStorage.getItem('bird-name-mode')||'short';$('#birdNames').onchange=run(async()=>{localStorage.setItem('bird-name-mode',$('#birdNames').value);await gallery()});
 $('#speciesLookup').oninput=debounce(run(async()=>{let q=$('#speciesLookup').value;let n=$('#speciesResults');if(!q.trim()){safeClear(n);return}let r=await api('/api/taxa?q='+encodeURIComponent(q));if($('#speciesLookup').value!==q)return;safeClear(n);for(let t of r.slice(0,10))n.append(button(t.short+'（'+t.name+'）',()=>{let input=$('#filters [name=species]');input.value=[...new Set([...input.value.split(',').filter(Boolean),t.code])].join(',');$('#speciesLookup').value='';safeClear(n)}))}),250)
 $('#addRoot').onsubmit=run(async e=>{e.preventDefault();let b=Object.fromEntries(new FormData(e.target));let r=await api('/api/roots',{method:'POST',json:b});await api('/api/scan/'+r.id,{method:'POST'});$('#manager').close();await refresh();message(t('掃描已啟動；大型目錄請稍候'))});
@@ -145,14 +189,22 @@ for(let [id,kind,file] of [['importEbird','ebird','ebirdFile'],['importTaxonomy'
 $('#aliasForm').onsubmit=run(async e=>{e.preventDefault();await api('/api/location-alias',{method:'PUT',json:Object.fromEntries(new FormData(e.target))});await fetchLocations();message(t('地點簡稱已儲存'))});
 $('#folderConfig').onclick=run(async()=>{await fetchLocations();$('#folderName').textContent=$('#selection').textContent;$('#folderDialog').showModal()});
 $('#folderForm').onsubmit=run(async e=>{e.preventDefault();let f=Object.fromEntries(new FormData(e.target));await api('/api/folder-context',{method:'PUT',json:{root,folder,location_id:f.location_id||null,species:f.species.split(',').map(x=>x.trim()).filter(Boolean)}});$('#folderDialog').close();message(t('資料夾候選已儲存'))});
-async function queue(ids,all_pending=false){let r=await api('/api/jobs',{method:'POST',json:{ids,all_pending}});message(t('排入 ')+r.queued+t(' 張照片。請啟動 GPU 工作程式。'));await status()}
-$('#queueVisible').onclick=run(()=>queue(visible.map(x=>x.id)));$('#queueAll').onclick=run(()=>queue([],true));$('#requeue').onclick=run(()=>queue([current.id]));
-$('#save').onclick=run(async()=>{current=await api('/api/photo/'+current.id,{method:'PUT',json:{revision:current.revision,boxes,shared:$('#shared').checked,checklist:$('#checklist').value||null}});boxes=structuredClone(current.boxes);detailSnapshot=editState();$('#editStatus').textContent=t('已確認儲存');renderBoxes();await gallery();updateDetailNav()});
+async function queue(ids,all_pending=false){if(!all_pending&&!ids.length)return;let r=await api('/api/jobs',{method:'POST',json:{ids,all_pending}});for(let id of ids)detailCache.delete(id);message(t('排入 ')+r.queued+t(' 張照片。請啟動 GPU 工作程式。'));await status();await gallery()}
+$('#queueVisible').onclick=run(()=>queue(visible.map(x=>x.id)));$('#queueAll').textContent=bi('Identify all pending (catalog)','辨識全圖庫未處理');$('#queueAll').onclick=run(()=>{if(confirm(bi('Queue all pending photos across the whole catalog, not just this folder?','辨識整個圖庫所有未處理照片，而不僅目前資料夾？')))return queue([],true)});$('#requeue').onclick=run(()=>queue([current.id]));
+$('#save').textContent=bi('Confirm & save →','確認儲存 →');$('#save').title=bi('Confirm and advance (Ctrl+Enter)','確認後下一張（Ctrl+Enter）');
+async function saveAndNext(){if(saveBusy||detailBusy||!owner||!current)return;let id=current.id,i=visible.findIndex(p=>p.id===id),nextId=visible[i+1]?.id,hadMore=more;saveBusy=true;updateDetailNav();try{
+current=await api('/api/photo/'+id,{method:'PUT',json:{revision:current.revision,result_version:current.result_version,boxes,shared:$('#shared').checked,checklist:$('#checklist').value||null}});boxes=structuredClone(current.boxes);detailSnapshot=editState();detailCache.set(id,Promise.resolve(current));selected.delete(id);autoSelected.delete(id);selectionInfo.delete(id);$('#editStatus').textContent=t('已確認儲存');$('#detailReview').textContent=bi('✓ Reviewed','✓ 已確認');$('#detailReview').classList.add('reviewed');renderBoxes();await gallery();
+if(nextId)await detail(nextId);else if(hadMore){let next=visible[i]&&visible[i].id!==id?visible[i]:null;if(!next&&more){page++;await gallery();next=visible[0]}if(next)await detail(next.id)}
+}finally{saveBusy=false;updateDetailNav()}}
+$('#save').onclick=run(saveAndNext);
 $('#draw').onclick=()=>{draw=!draw;$('#drawHelp').textContent=draw?t('在圖片上拖曳畫框'):'';updateOverlay()};
 const pos=e=>{let r=$('#overlay').getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))]};
 $('#overlay').onpointerdown=e=>{if(!draw||!owner)return;dragStart=pos(e);e.currentTarget.setPointerCapture(e.pointerId)};
 $('#overlay').onpointerup=e=>{if(!dragStart)return;let [a,b]=dragStart,[c,d]=pos(e);dragStart=null;draw=false;$('#drawHelp').textContent='';updateOverlay();if(Math.abs(c-a)>.001&&Math.abs(d-b)>.001){boxes.push({box:[Math.min(a,c),Math.min(b,d),Math.abs(c-a),Math.abs(d-b)],code:null,short:t('未辨識'),candidates:[]});renderBoxes()}};
-async function refresh(){await status();if(owner){await tree();await fetchLocations()}await gallery()}
-let lastScan='',lastDone=-1;
-setInterval(run(async()=>{if(!owner)return;let s=await status();let scan=JSON.stringify(s.scan);if(s.scan.state==='done'&&scan!==lastScan){await tree();await gallery()}lastScan=scan;let done=s.jobs.done||0;if(lastDone>=0&&done!==lastDone&&!$('#detail').open)await gallery();lastDone=done}),5000);
-run(async()=>{try{await refresh()}catch(e){if(token){token='';sessionStorage.removeItem('bird-owner');await refresh()}else throw e}})();
+async function refresh(){await status();if(initializing&&owner){let r=Number(bootParams.get('root'));if(Number.isInteger(r)&&r>0){root=r;folder=bootParams.get('folder')||'.'}else{root=null;folder=''}}
+if(initializing){let n=Number(bootParams.get('page'));page=Number.isFinite(n)?Math.max(0,Math.min(100000,Math.floor(n))):0}
+if(owner){await tree();await fetchLocations();$('#folderActions').hidden=!root;if(root&&!document.querySelector('[data-folder-key][aria-current=true]')){root=null;folder='';page=0;$('#folderActions').hidden=true;$('#selection').textContent=t('全部照片');highlightFolder()}}
+if(initializing)restoreFilters(bootParams);await gallery();if(initializing){initializing=false;let id=bootParams.get('photo');if(id&&visible.some(p=>p.id===id))await openDetail(id);persistURL()}}
+let lastScan='',lastJobs='',polling=false;
+setInterval(run(async()=>{if(!owner||polling||galleryPending||saveBusy)return;polling=true;try{let s=await status();let scan=JSON.stringify(s.scan),jobs=JSON.stringify(s.jobs);if(s.scan.state==='done'&&scan!==lastScan){await tree();await gallery({poll:true})}else if(jobs!==lastJobs||s.jobs?.pending||s.jobs?.running){await gallery({poll:true})}lastScan=scan;lastJobs=jobs}finally{polling=false}}),2500);
+run(async()=>{try{await refresh()}catch(e){if(token){token='';clearCaches();root=null;folder='';sessionStorage.removeItem('bird-owner');await refresh()}else throw e}})();
