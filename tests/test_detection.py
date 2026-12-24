@@ -24,3 +24,24 @@ class DetectionTests(unittest.TestCase):
         self.assertTrue(suggest_blur([im],im,[([.35,.35,.65,.65],.99)]))
         self.assertFalse(suggest_blur([im],im,[([.0,.0,.25,.25],.99)]))
         self.assertTrue(suggest_blur([],im,[]))
+
+    def test_checklist_priority_and_outside_review(self):
+        from inference import Classifier
+        import numpy as np
+        from types import SimpleNamespace
+        classifier=Classifier.__new__(Classifier)
+        classifier.labels=[('Listed','A a','aa'),('Outside','B b','bb'),('Other','C c','cc')]
+        classifier.by_code={'aa':0,'bb':1,'cc':2}
+        classifier.by_sci={'A a':0,'B b':1,'C c':2}
+        classifier.matrix=np.array([[.60],[.63],[.25]],dtype=np.float32)
+        classifier.session=SimpleNamespace(run=lambda *a:[np.ones((1,1),dtype=np.float32)])
+        image=Image.new('RGB',(224,224))
+        context={'candidates':[{'code':'aa','sci':'A a'}]}
+        result=classifier.classify([image],context)[0]
+        self.assertEqual(result['code'],'aa')
+        self.assertIsNone(result['outside'])
+        self.assertEqual([r['code'] for r in result['candidates']],['aa'])
+        classifier.matrix[1,0]=.85
+        result=classifier.classify([image],context)[0]
+        self.assertIsNone(result['code'])
+        self.assertEqual(result['outside']['code'],'bb')

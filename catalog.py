@@ -148,7 +148,7 @@ class Catalog:
                 taxa.append((code,sci,name,f.get('FAMILY_COM_NAME') or f.get('FAMILY_SCI_NAME',''),sci.split()[0],f.get('CATEGORY','species'),f.get('REPORT_AS',''),'' if re.search(r'[\u3400-\u9fff]',name) else name))
         if not taxa:raise ValueError('找不到 eBird 分類名錄欄位')
         with self.connect() as c:
-            c.executemany("INSERT INTO taxa(code,sci,name,family,genus,category,report_as,english) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET sci=excluded.sci,name=CASE WHEN excluded.english='' OR taxa.name=taxa.english OR taxa.sci!=excluded.sci THEN excluded.name ELSE taxa.name END,family=excluded.family,genus=excluded.genus,category=excluded.category,report_as=excluded.report_as,english=CASE WHEN excluded.english!='' OR taxa.sci!=excluded.sci THEN excluded.english ELSE taxa.english END",taxa)
+            c.executemany("INSERT INTO taxa(code,sci,name,family,genus,category,report_as,english) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET sci=excluded.sci,name=CASE WHEN excluded.english='' OR taxa.name=taxa.english OR taxa.sci!=excluded.sci THEN excluded.name ELSE taxa.name END,family=CASE WHEN excluded.family!='' OR taxa.sci!=excluded.sci THEN excluded.family ELSE taxa.family END,genus=excluded.genus,category=excluded.category,report_as=excluded.report_as,english=CASE WHEN excluded.english!='' OR taxa.sci!=excluded.sci THEN excluded.english ELSE taxa.english END",taxa)
         return len(taxa)
     def import_ebird(self,data):
         reader=csv_rows(data);required={'SUBMISSION_ID','SCIENTIFIC_NAME','COMMON_NAME','DATE','LOCATION_ID','LOCATION'}

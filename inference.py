@@ -6,7 +6,7 @@ import numpy as np
 MODEL_REPO='johnlian/WingCLIP-0.3'
 MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
 FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
-MODEL='Detector v3 focal quality + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+MODEL='Detector v4 checklist priority + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
 def download_models(directory):
     # Model files are directly downloaded from the pinned public revision, never committed.
     from huggingface_hub import snapshot_download
@@ -61,11 +61,17 @@ class Classifier:
             # Distinguish near alternatives from strong outside-list evidence; raw cosine is not probability.
             outside=row(global_best,s[global_best]) if target and global_best not in target else None
             if outside:outside['gap']=float(s[global_best]-s[best])
-            # Conservative heuristic pending Taiwan validation. Never claim a confident exact species from a low score.
+            # Cosine similarity is not calibrated confidence. A checklist is the
+            # primary candidate set; global guesses never replace its label.
+            # An unusually large margin is flagged for human review only.
+            if outside and not (outside['gap']>=.08 and float(s[global_best])>=.50):outside=None
+            if target:
+                alternatives=preferred[:8]
+                if outside:alternatives.append(global_best)
             runner=preferred[1] if len(preferred)>1 else next((i for i in ranked if i!=best),best)
             uncertain=float(s[best])<0.20 or (len(preferred)!=1 and float(s[best]-s[runner])<0.008)
-            # No forced label when list excludes a much better visual match; show both for review.
-            if outside and outside['gap']>0.04:uncertain=True
+            if outside:uncertain=True
+            if context.get('candidates') and not target:uncertain=True
             item=row(best,s[best]);item.update(candidates=[row(i,s[i]) for i in alternatives],outside=outside)
             if uncertain:item.update(code=None,name=None,sci=None)
             out.append(item)
@@ -117,7 +123,15 @@ def suggest_blur(crops,image=None,found=None):
     w,h=image.size
     center=image.crop((int(w*.35),int(h*.35),int(w*.65),int(h*.65)))
     center_score=focus_score(center)
-    return center_score is not None and center_score<40
+    if center_score is not None and center_score<40:return True
+    # For missed detections, inspect a finer central grid instead of counting
+    # sharp branches and foliage around the blurred subject as in-focus.
+    if not found:
+        patches=[image.crop((int(w*x),int(h*y),int(w*(x+.14)),int(h*(y+.14))))
+                 for x in (.36,.43,.50) for y in (.36,.43,.50)]
+        local=[v for patch in patches if (v:=focus_score(patch)) is not None]
+        if len(local)>=5 and sum(v<28 for v in local)>=5:return True
+    return False
 class Detector:
     def __init__(self,device,threshold=.25):
         import torch

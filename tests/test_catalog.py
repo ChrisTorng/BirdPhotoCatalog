@@ -31,6 +31,18 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(self.client.get('/api/photos?location=L2',headers=OW).json()['items']),0)
         self.cat.import_ebird(EB)
         with self.cat.connect() as c:self.assertEqual(c.execute('SELECT count(*) FROM observations').fetchone()[0],2)
+    def test_dashboard_snapshot_with_non_species(self):
+        from dashboard_import import import_snapshot
+        source={'taxa':[['greegr','Ardea alba','Great Egret','species','greegr'],['heron','Ardeidae sp.','Heron sp.','spuh',None]],
+                'locations':[['L1','Park',25,121]],
+                'checklists':[['S1','2026-07-01','08:00',60,0,[[0,3],[1,1]]]]}
+        out=import_snapshot(self.cat,json.dumps(source))
+        self.assertEqual(out,{'checklists':1,'observations':2,'taxa':2})
+        ctx=self.cat.detail(self.sha)['context']
+        self.assertEqual(ctx['checklist']['id'],'S1')
+        self.assertEqual([r['code'] for r in ctx['candidates']],['greegr'])
+        import_snapshot(self.cat,json.dumps(source))
+        with self.cat.connect() as c:self.assertEqual(c.execute('SELECT count(*) FROM observations').fetchone()[0],2)
     def test_single_checklist_outside_time(self):
         self.cat.import_ebird(EB.replace(b'08:00,60',b'06:00,60').split(b'S2,')[0]);self.assertIsNone(self.cat.detail(self.sha)['context']['checklist'])
     def test_bilingual_taxonomy(self):
@@ -50,6 +62,10 @@ class CatalogTests(unittest.TestCase):
     def test_owner_guest_and_worker(self):
         self.assertEqual(self.client.get('/api/photos').json()['items'],[])
         self.assertEqual(self.client.get('/api/image/'+self.sha).status_code,404)
+        self.assertEqual(self.client.get('/api/original/'+self.sha).status_code,403)
+        self.assertEqual(self.client.get('/api/original/'+self.sha,headers=WK).status_code,403)
+        r=self.client.get('/api/original/'+self.sha,headers=OW)
+        self.assertEqual(r.content,self.file.read_bytes());self.assertEqual(r.headers['content-type'],'image/jpeg')
         self.assertEqual(self.client.post('/api/jobs',json={'all_pending':True}).status_code,403)
         self.assertEqual(self.client.get('/api/worker/image/'+self.sha,headers=WK).status_code,409)
         self.assertEqual(self.client.post('/api/jobs',headers=OW,json={'all_pending':True}).json()['queued'],1)

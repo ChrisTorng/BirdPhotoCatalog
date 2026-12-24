@@ -46,7 +46,7 @@ Enter the worker token (not the admin token). Select **Identify page** or **Iden
 - Import both [Chinese taxonomy](https://api.ebird.org/v2/ref/taxonomy/ebird?fmt=csv&locale=zh) and [English taxonomy](https://api.ebird.org/v2/ref/taxonomy/ebird?fmt=csv&locale=en). The library includes the [eBirdScripts aliases](https://github.com/ChrisTorng/eBirdScripts/blob/main/counter/aliases.mjs). Name preference is independent of interface language.
 - EXIF capture time is preferred; folder date is the fallback. Match checklists by date, confirmed location aliases and checklist time. Ambiguous matches remain manual. Explicit folder species take precedence over the selected checklist, but the global visual candidates remain available for review.
 - A checklist is a candidate list, not evidence that each species appears in a particular photo. Out-of-list suggestions are flagged; distant/ambiguous detections may remain unidentified. No automatic edits to eBird.
-- Public API keys do not authorize personal historical data access. This version uses the official export; incremental eBirdDashboard synchronization and geographic/monthly frequency priors remain future work.
+- Public API keys do not authorize personal historical data access. Import the official personal export or an owner-provided eBirdDashboard snapshot locally with `python dashboard_import.py --data PATH snapshot.json`. No eBird password is required. Snapshot imports are manual; public hotspot occurrence history is not yet automatically incorporated. The personal checklist is the primary candidate set; exceptionally large outside-list similarity margins are flagged for review, never substituted automatically.
 
 ## Archive workflow
 

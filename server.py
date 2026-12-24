@@ -112,6 +112,9 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
         try:
             if kind=='ebird':return cat.import_ebird(bytes(data))
             if kind=='taxonomy':return {'taxa':cat.import_taxonomy(bytes(data))}
+            if kind=='dashboard':
+                from dashboard_import import import_snapshot
+                return import_snapshot(cat,bytes(data))
             raise HTTPException(404)
         except (ValueError,KeyError,UnicodeError) as e:raise HTTPException(400,str(e))
     @app.get('/api/taxa')
@@ -212,6 +215,17 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
         if not cat.detail(sha,r=='owner'):raise HTTPException(404)
         try:return FileResponse(cat.thumbnail(sha,size),media_type='image/jpeg')
         except (OSError,ValueError):raise HTTPException(404,'圖片離線')
+    @app.get('/api/original/{sha}')
+    def owner_original(sha:str,req:Request):
+        require(req,'owner')
+        if not re.fullmatch(r'[0-9a-f]{64}',sha):raise HTTPException(404)
+        from catalog import EXTENSIONS
+        import mimetypes
+        try:
+            path=cat.photo_path(sha)
+            if path.suffix.lower() not in EXTENSIONS:raise HTTPException(404)
+            return FileResponse(path,media_type=mimetypes.guess_type(path.name)[0] or 'application/octet-stream')
+        except (OSError,ValueError):raise HTTPException(404)
     @app.put('/api/photo/{sha}')
     def edit(sha:str,req:Request,b:Edit):
         require(req,'owner');boxes=validated_boxes(b.boxes)
