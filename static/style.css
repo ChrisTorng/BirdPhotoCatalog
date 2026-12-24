@@ -68,3 +68,27 @@
 #detail.saving #boxList,#detail.saving #checklist,#detail.saving #draw,#detail.saving #requeue{pointer-events:none;opacity:.7}
 #detail.saving #editStatus{font-weight:600;color:#276ca7}
 #zoomLevel{min-width:3.2em;text-align:center}
+
+/* Compact review toolbar: display-only brightness, inline metadata/actions. */
+.picture-tools{user-select:none;-webkit-user-select:none}
+.picture-tools button{touch-action:manipulation;user-select:none;-webkit-user-select:none}
+.brightness-control{display:inline-flex;flex-direction:row;align-items:center;gap:4px;white-space:nowrap}
+#brightness{width:86px;padding:0;border:0;background:transparent;accent-color:var(--accent)}
+#brightnessValue{min-width:32px;font-variant-numeric:tabular-nums;font-size:12px}
+#detail #editControls .checklist-select{flex-direction:row;align-items:center;gap:6px;margin-top:4px}
+.checklist-select>span{white-space:nowrap}.checklist-select>select{flex:1;min-width:0}
+#detail .checklist-link{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.checklist-location{min-width:0;overflow-wrap:anywhere}
+.checklist-range{margin-left:auto;white-space:nowrap}
+.box-heading{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap}
+.box-heading>strong{white-space:nowrap}
+.box-heading .box-metrics{white-space:nowrap;display:inline-flex;align-items:center;gap:3px}
+.metric{cursor:help}
+.box-heading .box-actions{display:flex;align-items:center;gap:4px;margin-left:auto}
+.box-heading .box-actions button{padding:2px 5px;font-size:12px}
+.box-heading .box-uncertain{font-size:11px}
+.boxrow .candidate{margin-top:4px}
+.candidate-choice{padding:1px 3px;gap:3px}
+.candidate-choice button{min-width:18px}
+#detailTrash{color:#b84938;margin-left:auto;font-weight:600}
+#detail.saving #detailTrash{opacity:.7}
