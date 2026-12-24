@@ -6,7 +6,7 @@ import numpy as np
 MODEL_REPO='johnlian/WingCLIP-0.3'
 MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
 FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
-MODEL='Detector v5 checklist priority and local focus + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+MODEL='Detector v6 transparent rankings + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
 def download_models(directory):
     # Model files are directly downloaded from the pinned public revision, never committed.
     from huggingface_hub import snapshot_download
@@ -49,31 +49,33 @@ class Classifier:
                 if b is not None:target.add(b)
             elif a is not None:target.add(a)
             elif b is not None:target.add(b)
-        def row(i,score):
+        def row(i,score,rank=None):
             common,sci,code=self.labels[i]
-            return {'code':code,'sci':sci,'name':common,'score':float(score)}
+            return {'code':code,'sci':sci,'name':common,'score':float(score),
+                    'in_checklist':i in target and context.get('basis')!='folder','global_rank':rank}
         out=[]
-        for feat,s in zip(features,sims):
-            ranked=np.argsort(s)[-5:][::-1].tolist()
+        for s in sims:
+            ranked=np.argsort(s)[-10:][::-1].tolist()
+            ranks={i:n+1 for n,i in enumerate(ranked)}
             global_best=ranked[0];preferred=sorted(target,key=lambda i:s[i],reverse=True)
             best=preferred[0] if preferred else global_best
-            alternatives=list(dict.fromkeys([best,*preferred[:4],*ranked]))[:10]
-            # Distinguish near alternatives from strong outside-list evidence; raw cosine is not probability.
-            outside=row(global_best,s[global_best]) if target and global_best not in target else None
-            if outside:outside['gap']=float(s[global_best]-s[best])
-            # Cosine similarity is not calibrated confidence. A checklist is the
-            # primary candidate set; global guesses never replace its label.
-            # An unusually large margin is flagged for human review only.
-            if outside and not (outside['gap']>=.08 and float(s[global_best])>=.50):outside=None
-            if target:
-                alternatives=preferred[:8]
-                if outside:alternatives.append(global_best)
+            # The global top ten are preserved verbatim, alongside up to ten
+            # checklist candidates, ordered by unmodified visual similarity.
+            alternatives=sorted(set(ranked+preferred[:10]),key=lambda i:(-float(s[i]),i))
+            outside=row(global_best,s[global_best],1) if target and global_best not in target else None
+            if outside:
+                outside['gap']=float(s[global_best]-s[best])
+                if not (outside['gap']>=.08 and float(s[global_best])>=.50):outside=None
             runner=preferred[1] if len(preferred)>1 else next((i for i in ranked if i!=best),best)
-            uncertain=float(s[best])<0.20 or (len(preferred)!=1 and float(s[best]-s[runner])<0.008)
-            if outside:uncertain=True
-            if context.get('candidates') and not target:uncertain=True
-            item=row(best,s[best]);item.update(candidates=[row(i,s[i]) for i in alternatives],outside=outside)
-            if uncertain:item.update(code=None,name=None,sci=None)
+            uncertain=float(s[best])<.20 or (len(preferred)!=1 and float(s[best]-s[runner])<.008)
+            unsupported=bool(context.get('candidates') and not target)
+            item=row(best,s[best],ranks.get(best))
+            item.update(candidates=[row(i,s[i],ranks.get(i)) for i in alternatives],
+                        outside=outside,uncertain=bool(uncertain or outside or unsupported))
+            # A strong outside alternative calls for review, but never replaces
+            # the checklist preselection. Only genuinely ambiguous/unsupported
+            # matches remain unknown.
+            if uncertain or unsupported:item.update(code=None,name=None,sci=None)
             out.append(item)
         return out
 
@@ -214,14 +216,9 @@ class Pipeline:
         predictions=self.classifier.classify(crops,context)
         output=[]
         for ((x,y,r,d),s),p in zip(found,predictions):
-            # Blur undermines evidence for an unusual species. Keep the
-            # reviewable unknown box and personal checklist alternatives,
-            # rather than displaying the outside-list hallucination.
-            if self.blur_suggested and p.get('outside') and context.get('candidates'):
-                outside_code=p['outside'].get('code')
-                p['candidates']=[c for c in p.get('candidates',[]) if c.get('code')!=outside_code]
-                p['outside']=None
-            # A few distant pixels cannot reliably establish a species; retain real boxes and alternatives.
-            if min((r-x)*w,(d-y)*h)<32:p.update(code=None,name=None,sci=None)
+            # Preserve raw rankings even for blurred images, but avoid suggesting
+            # a definite species when the underlying evidence is poor.
+            if self.blur_suggested or min((r-x)*w,(d-y)*h)<32:
+                p.update(code=None,name=None,sci=None,uncertain=True,outside=None)
             output.append(dict(p,box=[x,y,r-x,d-y],detection=float(s)))
         return output

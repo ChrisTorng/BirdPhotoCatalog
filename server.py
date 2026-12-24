@@ -19,14 +19,21 @@ class Box(BaseModel):
     score:float|None=None
     candidates:list[dict]=Field(default_factory=list,max_length=20)
     outside:dict|None=None
+    uncertain:bool=False
+    in_checklist:bool=False
+    global_rank:int|None=None
 class Edit(BaseModel):
     revision:int
+    result_version:str|None=None
     boxes:list[Box]=Field(max_length=1000)
     shared:bool=False
     checklist:str|None=None
 class Queue(BaseModel):
     ids:list[str]=Field(default_factory=list,max_length=500)
     all_pending:bool=False
+class ConfirmBatch(BaseModel):
+    ids:list[str]=Field(max_length=500)
+    versions:dict[str,str]=Field(default_factory=dict,max_length=500)
 class Finish(BaseModel):
     lease:str
     model:str=''
@@ -185,7 +192,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
             if value:cond += [f"EXISTS(SELECT 1 FROM json_each({source}) b JOIN taxa t ON t.code=json_extract(b.value,'$.code') WHERE t.{key} LIKE ?)"];params += ['%'+value+'%']
         from catalog import short_name
         with cat.connect() as c:
-            rows=c.execute("SELECT p.id,p.captured,p.reviewed,p.shared,r.model,r.blur_suggested,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id WHERE "+' AND '.join(cond)+' ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id LIMIT ? OFFSET ?',params+[limit+1,page*limit]).fetchall()
+            rows=c.execute("SELECT p.id,p.captured,p.width,p.height,p.revision,p.reviewed,p.shared,r.model,r.created,r.blur_suggested,j.state AS job_state,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE "+' AND '.join(cond)+' ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id LIMIT ? OFFSET ?',params+[limit+1,page*limit]).fetchall()
             # Gallery returns only compact labels, not candidate lists, paths, or checklist details.
             raw=[json.loads(row['boxes']) for row in rows[:limit]]
             codes={b['code'] for bs in raw for b in bs if b.get('code')}
@@ -199,9 +206,13 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
                 for b in bs:
                     t=lookup.get(b.get('code'));name=b.get('name')
                     if t and (not b.get('sci') or t['sci']==b['sci']):name=t['name']
-                    labels.append({'code':b.get('code'),'name':name,'english':(t.get('english') if t else None) or b.get('english'),'short':short_name(b.get('code'),name or '未辨識')})
-                item={'id':row['id'],'captured':row['captured'],'boxes':labels}
-                if owner:item.update(reviewed=row['reviewed'],shared=row['shared'],model=row['model'],blur_suggested=bool(row['blur_suggested']) and not row['reviewed'] and not row['shared'])
+                    labels.append({'code':b.get('code'),'name':name,'english':(t.get('english') if t else None) or b.get('english'),'uncertain':bool(b.get('uncertain')),'short':short_name(b.get('code'),name or '未辨識')})
+                item={'id':row['id'],'captured':row['captured'],'width':row['width'],'height':row['height'],'boxes':labels}
+                if owner:item.update(reviewed=row['reviewed'],shared=row['shared'],model=row['model'],
+                    job_state=row['job_state'],result_version=f"{row['revision']}:{row['created']}",
+                    reviewable=bool(not row['reviewed'] and row['model'] and row['job_state']=='done'
+                                    and not row['blur_suggested'] and bs and all(b.get('code') and not b.get('uncertain') for b in bs)),
+                    blur_suggested=bool(row['blur_suggested']) and not row['reviewed'] and not row['shared'])
                 items.append(item)
         return {'items':items,'more':len(rows)>limit}
     @app.get('/api/photo/{sha}')
@@ -212,7 +223,8 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
     @app.get('/api/image/{sha}')
     def image(sha:str,req:Request,size:int=400):
         r=role(req);size=400 if size<=400 else 1600
-        if not cat.detail(sha,r=='owner'):raise HTTPException(404)
+        with cat.connect() as c:
+            if not c.execute('SELECT 1 FROM photos p WHERE p.id=? AND (?=1 OR p.shared=1) AND EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1)',(sha,int(r=='owner'))).fetchone():raise HTTPException(404)
         try:return FileResponse(cat.thumbnail(sha,size),media_type='image/jpeg')
         except (OSError,ValueError):raise HTTPException(404,'圖片離線')
     @app.get('/api/original/{sha}')
@@ -230,12 +242,41 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
     def edit(sha:str,req:Request,b:Edit):
         require(req,'owner');boxes=validated_boxes(b.boxes)
         with cat.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if b.result_version is not None:
+                row=c.execute('SELECT p.revision,r.created,j.state FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE p.id=?',(sha,)).fetchone()
+                if not row or b.result_version!=f"{row['revision']}:{row['created']}" or row['state'] in ('pending','running'):
+                    raise HTTPException(409,'Photo or recognition result changed; reload first')
             if b.checklist and not c.execute('SELECT 1 FROM checklists WHERE id=?',(b.checklist,)).fetchone():raise HTTPException(400,'找不到鳥單')
             cur=c.execute('UPDATE photos SET revision=revision+1,shared=?,reviewed=1,checklist=? WHERE id=? AND revision=?',(int(b.shared),b.checklist,sha,b.revision))
             if not cur.rowcount:raise HTTPException(409,'另一台已更新，請重新開啟')
             c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,json.dumps(boxes,ensure_ascii=False),time.time()))
         if not b.checklist:cat.relink()
         return cat.detail(sha)
+    @app.post('/api/photos/confirm')
+    def confirm_batch(req:Request,b:ConfirmBatch):
+        require(req,'owner')
+        confirmed=[];skipped=[]
+        with cat.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            for sha in dict.fromkeys(b.ids):
+                row=c.execute("SELECT p.revision,p.reviewed,r.created,r.boxes,r.model,r.blur_suggested,j.state FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE p.id=? AND EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1)",(sha,)).fetchone()
+                reason=None
+                if not row:reason='missing'
+                elif row['reviewed']:reason='already reviewed'
+                elif b.versions.get(sha)!=f"{row['revision']}:{row['created']}":reason='result changed'
+                elif row['state']!='done' or not row['model']:reason='not completed'
+                elif row['blur_suggested']:reason='possible blur'
+                else:
+                    boxes=json.loads(row['boxes'] or '[]')
+                    if not boxes or any(not x.get('code') or x.get('uncertain') for x in boxes):reason='needs individual review'
+                if reason:skipped.append({'id':sha,'reason':reason});continue
+                # Freeze exactly the reviewed worker result as a human edit;
+                # later recognition never overwrites it or changes sharing.
+                c.execute('UPDATE photos SET revision=revision+1,reviewed=1 WHERE id=?',(sha,))
+                c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,row['boxes'],time.time()))
+                confirmed.append(sha)
+        return {'confirmed':confirmed,'skipped':skipped}
     @app.post('/api/jobs')
     def queue(req:Request,b:Queue):
         require(req,'owner')

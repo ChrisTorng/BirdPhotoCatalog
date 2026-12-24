@@ -93,6 +93,40 @@ class CatalogTests(unittest.TestCase):
         r=self.client.put('/api/folder-context',headers=OW,json={'root':self.rid,'folder':'20260701','species':['comkin1'],'location_id':'L2'})
         self.assertEqual(r.status_code,200,r.text)
         ctx=self.cat.detail(self.sha)['context'];self.assertEqual(ctx['basis'],'folder');self.assertEqual(ctx['candidates'][0]['code'],'comkin1');self.assertIsNone(ctx['checklist'])
+    def test_batch_review_with_fresh_completed_result(self):
+        self.cat.import_taxonomy(TAX); self.cat.import_ebird(EB)
+        body={'ids':[self.sha],'versions':{}}
+        self.assertEqual(self.client.post('/api/photos/confirm',json=body).status_code,403)
+        self.client.post('/api/jobs',headers=OW,json={'ids':[self.sha]})
+        item=self.client.get('/api/photos',headers=OW).json()['items'][0]
+        self.assertEqual(item['job_state'],'pending')
+        self.assertEqual((item['width'],item['height']),(200,100))
+        self.assertFalse(item['reviewable'])
+        lease=self.client.post('/api/worker/claim',headers=WK).json()['lease']
+        item=self.client.get('/api/photos',headers=OW).json()['items'][0]
+        self.assertEqual(item['job_state'],'running')
+        self.client.post('/api/worker/finish/'+self.sha,headers=WK,json={'lease':lease,'model':'test','boxes':[{'box':[0,0,.2,.4],'code':'greegr','name':'Great Egret'}]})
+        item=self.client.get('/api/photos',headers=OW).json()['items'][0]
+        self.assertEqual(item['job_state'],'done');self.assertTrue(item['reviewable'])
+        self.assertEqual(self.client.post('/api/photos/confirm',headers=OW,json=body).json()['skipped'][0]['reason'],'result changed')
+        body['versions']={self.sha:item['result_version']}
+        self.assertEqual(self.client.post('/api/photos/confirm',headers=OW,json=body).json()['confirmed'],[self.sha])
+        detail=self.client.get('/api/photo/'+self.sha,headers=OW).json()
+        self.assertTrue(detail['reviewed']);self.assertEqual(detail['revision'],1)
+        self.assertFalse(detail['shared']);self.assertEqual(detail['boxes'][0]['code'],'greegr')
+        self.assertEqual(self.client.post('/api/photos/confirm',headers=OW,json=body).json()['skipped'][0]['reason'],'already reviewed')
+    def test_batch_review_rejects_uncertain_and_blur(self):
+        for boxes,blur,reason in [([],False,'needs individual review'),
+               ([{'box':[0,0,.2,.4],'code':'greegr','uncertain':True}],False,'needs individual review'),
+               ([{'box':[0,0,.2,.4],'code':'greegr'}],True,'possible blur')]:
+            self.client.post('/api/jobs',headers=OW,json={'ids':[self.sha]})
+            lease=self.client.post('/api/worker/claim',headers=WK).json()['lease']
+            self.client.post('/api/worker/finish/'+self.sha,headers=WK,json={'lease':lease,'model':'test','boxes':boxes,'blur_suggested':blur})
+            item=self.client.get('/api/photos',headers=OW).json()['items'][0]
+            self.assertFalse(item['reviewable'])
+            result=self.client.post('/api/photos/confirm',headers=OW,json={'ids':[self.sha],'versions':{self.sha:item['result_version']}}).json()
+            self.assertEqual(result['skipped'][0]['reason'],reason)
+            self.assertEqual(result['confirmed'],[])
     def test_trash_requires_owner_and_confirmation_and_preserves_content(self):
         body={'ids':[self.sha],'confirm':'MOVE SELECTED TO TRASH'}
         self.assertEqual(self.client.post('/api/photos/trash',json=body).status_code,403)

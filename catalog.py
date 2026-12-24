@@ -225,7 +225,8 @@ class Catalog:
         ret=[]
         for o in c.execute(f'SELECT DISTINCT sci,name FROM observations WHERE checklist IN ({qs})',ids):
             taxa=c.execute('SELECT * FROM taxa WHERE sci=?',(o['sci'],)).fetchall()
-            t=taxa[0] if len(taxa)==1 else None
+            species=[t for t in taxa if t['category']=='species']
+            t=species[0] if len(species)==1 else taxa[0] if len(taxa)==1 else None
             if t and t['category']!='species' and t['report_as'] and t['category'] in ('issf','intergrade','form','domestic'):
                 t=c.execute("SELECT * FROM taxa WHERE code=? AND category='species'",(t['report_as'],)).fetchone()
             if t and t['category']=='species':ret.append(dict(t))
@@ -299,6 +300,8 @@ class Catalog:
                     candidate['short']=short_name(candidate.get('code'),candidate.get('name',''))
             data={**dict(p),'boxes':boxes,'model':r['model'] if r else None}
             if owner:
+                data['result_version']=f"{p['revision']}:{r['created'] if r else None}"
+                data['blur_suggested']=bool(r['blur_suggested']) if r else False
                 data['paths']=[dict(f) for f in c.execute('SELECT root,path,available FROM files WHERE photo=?',(sha,))]
                 data['context']=self.context(c,sha)
                 data['archive_links']=[]

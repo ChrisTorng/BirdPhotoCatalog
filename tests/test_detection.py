@@ -57,13 +57,16 @@ class DetectionTests(unittest.TestCase):
         result=classifier.classify([image],context)[0]
         self.assertEqual(result['code'],'aa')
         self.assertIsNone(result['outside'])
-        self.assertEqual([r['code'] for r in result['candidates']],['aa'])
+        self.assertEqual([r['code'] for r in result['candidates']],['bb','aa','cc'])
+        self.assertEqual([r['global_rank'] for r in result['candidates']],[1,2,3])
+        self.assertTrue(result['candidates'][1]['in_checklist'])
         classifier.matrix[1,0]=.85
         result=classifier.classify([image],context)[0]
-        self.assertIsNone(result['code'])
+        self.assertEqual(result['code'],'aa')
+        self.assertTrue(result['uncertain'])
         self.assertEqual(result['outside']['code'],'bb')
 
-    def test_blurred_outside_suggestion_not_shown(self):
+    def test_blurred_raw_candidates_preserved(self):
         from inference import Pipeline
         from types import SimpleNamespace
         pipe=Pipeline.__new__(Pipeline)
@@ -76,4 +79,5 @@ class DetectionTests(unittest.TestCase):
         self.assertTrue(pipe.blur_suggested)
         self.assertIsNone(result['code'])
         self.assertIsNone(result['outside'])
-        self.assertEqual([c['code'] for c in result['candidates']],['listed'])
+        self.assertTrue(result['uncertain'])
+        self.assertEqual([c['code'] for c in result['candidates']],['listed','other'])
