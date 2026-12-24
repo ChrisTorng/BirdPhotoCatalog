@@ -14,9 +14,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 STATIC = Path(__file__).resolve().parents[1] / 'static'
-PHOTO = {'id':'a','captured':'2026-06-21 15:25:29','reviewed':0,'shared':0,'model':'fixture','blur_suggested':False,'job_state':'done','reviewable':True,'result_version':'v1','revision':0,
+PHOTO = {'id':'a','captured':'2026-06-21 15:25:29','reviewed':0,'shared':0,'model':'fixture','blur_suggested':False,'job_state':'done','reviewable':True,'result_version':'v1','revision':0,'checklist_id':'S1','brightness':1.4,
          'boxes':[{'code':'blabul1','name':'紅嘴黑鵯','english':'Black Bulbul','short':'紅嘴','sci':'Hypsipetes leucocephalus','box':[.3,.25,.3,.4],'detection':.99,'score':.7,'candidates':[{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','score':.7,'in_checklist':True,'global_rank':2},{'code':'dollarb1','name':'佛法僧','short':'佛法僧','score':.8,'in_checklist':False,'global_rank':1},{'code':'otherbird','name':'Lower outsider','score':.6,'in_checklist':False,'global_rank':3},{'code':'listed2','name':'Listed alternative','score':.5,'in_checklist':True} ]},{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','box':[.72,.15,.15,.2],'candidates':[]} ]}
-ROWS = [PHOTO,{**PHOTO,'id':'b','boxes':[],'reviewable':False},{**PHOTO,'id':'c','blur_suggested':True,'boxes':[],'reviewable':False}]
+ROWS = [PHOTO,{**PHOTO,'id':'b','boxes':[],'reviewable':False,'checklist_id':None,'brightness':1.0},{**PHOTO,'id':'c','blur_suggested':True,'boxes':[],'reviewable':False,'checklist_id':'S2','brightness':1.2}]
+RED={'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','english':'Black Bulbul'}
+DOVE={'code':'spodov','name':'珠頸斑鳩','short':'珠頸','english':'Spotted Dove'}
+BARBET={'code':'taibar1','name':'五色鳥','short':'五色','english':'Taiwan Barbet'}
+GROUPS={
+ 'S1':{'id':'S1','date':'2026-06-21','time':'06:10:00','duration':24,'location':'Fixture park','identified':0,'total':2,'reviewed':0,'seen':[],'missing':[RED,DOVE,BARBET],'species':[RED,DOVE,BARBET]},
+ 'S2':{'id':'S2','date':'2026-06-21','time':'08:15:00','duration':15,'location':'Fixture trail','identified':1,'total':1,'reviewed':0,'seen':[BARBET],'missing':[DOVE],'species':[DOVE,BARBET]},
+}
 CHECK = {'id':'S1','location':'Fixture park','start':'2026-06-21 15:10:00','end':'2026-06-21 15:34:00'}
 PICTURE = b'<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#557766"/></svg>'
 ORIGINAL = b'<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200"><rect width="1600" height="1200" fill="#557766"/></svg>'
@@ -26,9 +33,26 @@ document.addEventListener('DOMContentLoaded',async()=>{
  let waitCount=0;const ready=async(fn)=>{let step=++waitCount;for(let i=0;i<80;i++){if(fn())return;await pause()}throw Error('Timed out step '+step+' (zoom '+document.querySelector('#zoomLevel')?.textContent+' image '+document.querySelector('#imageStatus')?.textContent+' pos '+document.querySelector('#detailPosition')?.textContent+' toast '+document.querySelector('#toast')?.textContent+' busy '+detailBusy+' save '+saveBusy+' current '+current?.id+')')};
  const expect=(v,m)=>{if(!v)throw Error(m)};
  const q=s=>document.querySelector(s);
- const restoring=new URLSearchParams(location.search).get('photo')==='a',familyTest=new URLSearchParams(location.search).get('family_test')==='1',trashTest=new URLSearchParams(location.search).get('trash_test')==='1';
+ const restoring=new URLSearchParams(location.search).get('photo')==='a',familyTest=new URLSearchParams(location.search).get('family_test')==='1',trashTest=new URLSearchParams(location.search).get('trash_test')==='1',groupTest=new URLSearchParams(location.search).get('group_test')==='1';
  window.confirm=()=>true; // exercise explicitly synthetic actions only
  try{
+ if(groupTest){
+  await ready(()=>q('#grid .card')&&q('.checklist-group'));
+  let headers=[...document.querySelectorAll('.checklist-group')];
+  expect(headers.length===4,'Distinct contiguous runs including repeated checklist and unmatched');
+  expect(headers[0].textContent.includes('06:10 – 06:34')&&headers[0].textContent.includes('Fixture park'),'Checklist title time and location');
+  expect(headers[0].querySelector('a').href.endsWith('/atlastw/checklist/S1'),'Group checklist link');
+  expect(headers[0].querySelector('.group-species').textContent==='紅嘴、珠頸、五色','Before recognition list all checklist species without parentheses');
+  expect(headers[1].textContent.includes('No matching checklist'),'Unmatched run separated');
+  expect(headers[2].querySelector('.group-species').textContent==='五色 (珠頸)','After recognition seen then missing parentheses');
+  let card=q('[data-photo-id="a"]'),img=card.querySelector('img');card.focus();
+  await fetch('/fixture/group-update');await gallery({poll:true});
+  expect(q('.checklist-group')===headers[0]&&q('[data-photo-id="a"]')===card&&card.querySelector('img')===img,'Group update reuses header/card/image');
+  expect(document.activeElement===card,'Group update keeps focus');
+  expect(headers[0].querySelector('.group-species').textContent==='珠頸、紅嘴 (五色)','Updated seen order and missing species');
+  expect(headers[3].querySelector('.group-species').textContent==='珠頸、紅嘴 (五色)','Repeated checklist group updated too');
+  document.body.setAttribute('data-ui-test','passed');return;
+ }
  if(trashTest){
   await ready(()=>q('#grid .card'));q('#grid .card').click();
   await ready(()=>q('#detail').open&&!q('#detailTrash').disabled);
@@ -45,6 +69,8 @@ document.addEventListener('DOMContentLoaded',async()=>{
  if(familyTest){
   await ready(()=>q('#grid .card')&&q('[data-folder-key="1:Bird/2026-06-21"]'));
   expect(!q('#side').hidden&&q('#folderActions').hidden,'Family has read-only folder tree');
+  expect(!q('.checklist-group'),'Guest never shows private checklist groups');
+  expect(q('[data-photo-id="a"] img').style.filter==='brightness(1.4)','Guest sees saved brightness');
   expect(q('#settings').hidden&&q('#trashBar').hidden,'Family admin actions hidden');
   q('#grid .card').click();await ready(()=>q('#detail').open&&q('#bigPicture').complete&&q('#bigPicture').naturalWidth);
   expect(q('#editControls').hidden&&q('#openOriginal').hidden&&!q('#shared')&&q('#detailTrash').closest('#editControls').hidden,'Family no write or original controls');
@@ -58,6 +84,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
   expect(q('#filters [name="min_birds"]').value==='1','Filter restored');
   expect(q('#birdNames').value==='full','Name preference restored');
   expect(q('#detailPosition').textContent==='1 / 3','Photo restored');
+  expect(q('#brightness').value==='140','URL-restored detail loads saved brightness');
   expect(!q('#filterPanel').open,'Active filters can remain collapsed');
   document.body.setAttribute('data-ui-test','passed');return;
  }
@@ -75,7 +102,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
  expect(q('#confirmSelected').textContent.includes('(1)'),'Only reviewable selected item eligible');
  await gallery({poll:true});expect(q('#grid .card')===original&&q('#grid .card img')===image,'Polling preserves existing image and card');
  expect(document.activeElement===original,'Polling preserves thumbnail focus');
- original.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));expect(document.activeElement===q('#grid .card:nth-child(2)'),'Arrow navigates thumbnails');
+ original.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));expect(document.activeElement===q('[data-photo-id="b"]'),'Arrow navigates thumbnails');
  q('#grid .card').click();
  await ready(()=>q('#detail').open&&q('#bigPicture').complete&&q('#bigPicture').naturalWidth);
  expect(q('#detailContext a').href.endsWith('/atlastw/checklist/S1'),'Checklist link');
@@ -96,14 +123,16 @@ document.addEventListener('DOMContentLoaded',async()=>{
  expect(q('.box-heading .box-actions')?.querySelectorAll('button').length===2&&!q('#boxList input'),'Unknown and Remove inline, no detail search');
  expect(!q('#shared'),'Per-item sharing removed');
  expect(q('#zoomLevel').textContent==='100%','Initial fit view');
+ expect(q('#brightness').value==='140'&&q('#bigPicture').style.filter==='brightness(1.4)','Detail loads saved brightness');
+ expect(q('[data-photo-id="a"] img').style.filter==='brightness(1.4)','Thumbnail uses saved brightness');
  let previewSource=q('#bigPicture').src;q('#brightness').value='170';q('#brightness').dispatchEvent(new Event('input',{bubbles:true}));
  expect(q('#bigPicture').style.filter==='brightness(1.7)'&&q('#bigPicture').src===previewSource,'Brightness changes only view');
  expect(getComputedStyle(q('#zoomIn')).userSelect==='none'&&getComputedStyle(q('#zoomOut')).userSelect==='none','Rapid zoom clicks cannot select text');
  q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'1',bubbles:true}));
  await ready(()=>q('.rectangle.active-box')&&q('#zoomLevel').textContent!=='100%'&&q('#imageStatus').textContent.includes('Full resolution'));
  expect(q('#bigPicture').naturalWidth===1600,'Original resolution fetched on zoom');
- document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'0',bubbles:true}));
- expect(!q('.rectangle.active-box')&&q('#zoomLevel').textContent==='100%'&&q('#brightness').value==='100'&&q('#bigPicture').style.filter==='none','Zero clears selected box, zoom, brightness');
+ q('#brightness').focus();q('#brightness').dispatchEvent(new KeyboardEvent('keydown',{key:'0',bubbles:true}));
+ expect(!q('.rectangle.active-box')&&q('#zoomLevel').textContent==='100%'&&q('#brightness').value==='170'&&q('#bigPicture').style.filter==='brightness(1.7)','Zero clears selected box and zoom, preserves brightness');
  q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'1',bubbles:true}));
  expect(q('#zoomLevel').textContent!=='100%','Select again after reset');
  const stage=q('#imageStage'),wrap=q('#pictureWrap');let oldTransform=stage.style.transform,wr=wrap.getBoundingClientRect();wrap.setPointerCapture=()=>{};
@@ -133,9 +162,13 @@ document.addEventListener('DOMContentLoaded',async()=>{
  q('#toggleBoxes').click();expect(q('#overlay').classList.contains('hide-boxes'),'Toggle boxes');
  q('#toggleBoxes').click();
  q('#detailNext').click();await ready(()=>q('#detailPosition').textContent==='2 / 3'&&!q('#detailNext').disabled&&!q('#save').disabled);
- q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));await ready(()=>q('#detailPosition').textContent==='3 / 3'&&!q('#detailPrev').disabled&&!q('#save').disabled);
+ expect(q('#brightness').value==='100','Next photo does not inherit brightness');
+ q('#brightness').focus();q('#brightness').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));await ready(()=>q('#detailPosition').textContent==='3 / 3'&&!q('#detailPrev').disabled&&!q('#save').disabled);
+ expect(q('#brightness').value==='120','Arrow from slider navigates and loads next brightness');
  expect(q('#detailNext').disabled,'Last photo cannot go forward');
- q('#detailPrev').click();await ready(()=>q('#detailPosition').textContent==='2 / 3'&&!q('#detailNext').disabled&&!q('#save').disabled);
+ q('#checklist').focus();q('#checklist').dispatchEvent(new KeyboardEvent('keydown',{key:'PageUp',bubbles:true}));await ready(()=>q('#detailPosition').textContent==='2 / 3'&&!q('#detailNext').disabled&&!q('#save').disabled);
+ expect(q('#brightness').value==='100','PageUp from checklist dropdown navigates');
+ q('#brightness').value='150';q('#brightness').dispatchEvent(new Event('input',{bubbles:true}));
  expect(q('#save').getBoundingClientRect().top<innerHeight,'Save is accessible near top');
  let requestsAfterSave=[],realFetch=window.fetch;
  window.fetch=(url,...args)=>{if(String(url).startsWith('/api/photos?'))requestsAfterSave.push(q('#detail').open?q('#detailPosition').textContent:'closed');return realFetch(url,...args)};
@@ -144,20 +177,21 @@ document.addEventListener('DOMContentLoaded',async()=>{
  // Repeated shortcut while in-flight must not send a duplicate PUT.
  document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
  await ready(()=>q('#editStatus').textContent.includes('Save failed'));
- expect(q('#detailPosition').textContent==='2 / 3'&&q('#detail').open,'Failed save retains same photo');
+ expect(q('#detailPosition').textContent==='2 / 3'&&q('#detail').open&&q('#brightness').value==='150','Failed save retains same photo and brightness');
  requestsAfterSave.length=0;
  document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
- await ready(()=>q('#detailPosition').textContent==='3 / 3'&&!q('#save').disabled&&q('#grid .card:nth-child(2)').classList.contains('reviewed-card'));
+ await ready(()=>q('#detailPosition').textContent==='3 / 3'&&!q('#save').disabled&&q('[data-photo-id="b"]').classList.contains('reviewed-card'));
  expect(!requestsAfterSave.some(v=>v==='2 / 3'),'Save advances before full gallery refresh');
  expect(new URLSearchParams(location.search).get('photo')==='c','Save advances immediately');
+ expect(q('[data-photo-id="b"] img').style.filter==='brightness(1.5)','Saved brightness immediately applies to thumbnail');
  q('#detail [data-close]').click();await ready(()=>!q('#detail').open);
  expect(q('#confirmSelected').textContent.includes('(1)'),'Bulk eligibility still excludes blur');
  q('#confirmSelected').click();
  await ready(()=>q('#grid .card').classList.contains('reviewed-card')&&q('#confirmSelected').disabled);
- expect(q('#grid .card:nth-child(3) .photo-check').checked,'Blurred selection preserved, not confirmed');
- q('#grid .card:nth-child(3)').click();await ready(()=>q('#detail').open&&q('#detailPosition').textContent==='3 / 3'&&!q('#save').disabled);
+ expect(q('[data-photo-id="c"] .photo-check').checked,'Blurred selection preserved, not confirmed');
+ q('[data-photo-id="c"]').click();await ready(()=>q('#detail').open&&q('#detailPosition').textContent==='3 / 3'&&!q('#save').disabled);
  document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
- await ready(()=>!q('#detail').open&&q('#grid .card:nth-child(3)').classList.contains('reviewed-card')&&!new URLSearchParams(location.search).get('photo'));
+ await ready(()=>!q('#detail').open&&q('[data-photo-id="c"]').classList.contains('reviewed-card')&&!new URLSearchParams(location.search).get('photo'));
  expect(!new URLSearchParams(location.search).get('photo'),'Final save closes detail');
  document.body.setAttribute('data-ui-test','passed');
  }catch(e){document.body.setAttribute('data-ui-test','failed:'+e.message)}
@@ -168,6 +202,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
     def do_GET(self):
         path=urlparse(self.path).path
+        if path=='/fixture/group-update':
+            self.server.groups['S1'].update(identified=2,seen=[DOVE,RED],missing=[BARBET])
+            return self.send(b'{}','application/json')
         if path=='/':
             payload=(STATIC/'index.html').read_text(encoding='utf-8').replace('</body>','<script>'+SCRIPT+'</script></body>').encode()
             return self.send(payload,'text/html; charset=utf-8')
@@ -184,7 +221,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         elif path=='/api/folders':
             data=[{'root':1,'folder':'Bird/2026-06-21','count':len(self.server.rows)}]
         elif path=='/api/photos':
-            data={'items':self.server.rows,'more':False}
+            data={'items':self.server.rows,'groups':self.server.groups,'more':False}
         elif path=='/api/locations':
             data={'locations':[],'aliases':[]}
         elif path.startswith('/api/photo/'):
@@ -203,7 +240,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if self.path.endswith('/b') and sum(path.endswith('/b') for path,data in self.server.saves)==1:
             return self.send(json.dumps({'detail':'Synthetic transient error'}).encode(),'application/json',status=503)
         row=next(r for r in self.server.rows if r['id']==self.path.rsplit('/',1)[1])
-        row.update(reviewed=1,reviewable=False,revision=1,result_version='v2',boxes=body['boxes'])
+        row.update(reviewed=1,reviewable=False,revision=1,result_version='v2',boxes=body['boxes'],brightness=body.get('brightness',row['brightness']))
         self.send(json.dumps(self.detail(row)).encode(),'application/json')
     def do_POST(self):
         body=self.read_body()
@@ -235,9 +272,11 @@ class BrowserTest(unittest.TestCase):
         t=threading.Thread(target=server.serve_forever,daemon=True)
         t.start()
         try:
-            for size,query in [('1365,768',''),('390,844',''),('1365,768','?root=1&folder=Bird%2F2026-06-21&page=1&min_birds=1&names=full&photo=a'),('1365,768','?root=1&folder=Bird%2F2026-06-21&family_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&trash_test=1')]:
+            for size,query in [('1365,768',''),('390,844',''),('1365,768','?root=1&folder=Bird%2F2026-06-21&page=1&min_birds=1&names=full&photo=a'),('1365,768','?root=1&folder=Bird%2F2026-06-21&family_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&trash_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&group_test=1')]:
                 with self.subTest(size=size,query=query),tempfile.TemporaryDirectory(prefix='bird-ui-') as profile:
                     server.rows=copy.deepcopy(ROWS)
+                    if 'group_test=1' in query:server.rows.append({**copy.deepcopy(PHOTO),'id':'d','captured':'2026-06-21 09:00:00'})
+                    server.groups=copy.deepcopy(GROUPS)
                     server.saves=[]
                     server.confirmations=[]
                     server.trashes=[]
@@ -251,6 +290,9 @@ class BrowserTest(unittest.TestCase):
                         self.assertEqual([row[0] for row in server.saves],['/api/photo/b','/api/photo/b','/api/photo/c'])
                         self.assertEqual(server.saves[0][1]['result_version'],'v1')
                         self.assertEqual(server.saves[0][1]['revision'],0)
+                        self.assertEqual(server.saves[0][1]['brightness'],1.5)
+                        self.assertEqual(server.saves[1][1]['brightness'],1.5)
+                        self.assertEqual(server.saves[2][1]['brightness'],1.2)
                         self.assertEqual(server.confirmations,[('/api/photos/confirm',{'ids':['a'],'versions':{'a':'v1'}})])
                         self.assertNotIn('shared',server.saves[0][1])
                         self.assertEqual(server.original_requests,['/api/original/a'])

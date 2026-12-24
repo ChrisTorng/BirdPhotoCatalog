@@ -92,3 +92,11 @@
 .candidate-choice button{min-width:18px}
 #detailTrash{color:#b84938;margin-left:auto;font-weight:600}
 #detail.saving #detailTrash{opacity:.7}
+
+/* One compact separator per chronological checklist run; cards remain keyed. */
+.checklist-group{grid-column:1/-1;display:flex;align-items:baseline;gap:5px 10px;flex-wrap:wrap;padding:4px 7px;border-bottom:1px solid var(--border);background:#eaf1eb;min-width:0}
+.group-title{display:inline-flex;align-items:baseline;gap:6px;flex-wrap:wrap;font-size:13px}
+.group-time{font-variant-numeric:tabular-nums;white-space:nowrap}
+.group-species{font-size:12px;overflow-wrap:anywhere}
+.group-missing{color:#6a796d}
+.checklist-group+.card{margin-top:0}
