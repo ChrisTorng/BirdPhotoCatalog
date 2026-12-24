@@ -93,6 +93,39 @@ class CatalogTests(unittest.TestCase):
         r=self.client.put('/api/folder-context',headers=OW,json={'root':self.rid,'folder':'20260701','species':['comkin1'],'location_id':'L2'})
         self.assertEqual(r.status_code,200,r.text)
         ctx=self.cat.detail(self.sha)['context'];self.assertEqual(ctx['basis'],'folder');self.assertEqual(ctx['candidates'][0]['code'],'comkin1');self.assertIsNone(ctx['checklist'])
+    def test_single_review_does_not_relink_entire_library(self):
+        self.cat.import_ebird(EB)
+        self.cat.import_taxonomy(TAX)
+        self.client.put('/api/photo/'+self.sha,headers=OW,json={'revision':0,'boxes':[],'checklist':'S2'})
+        def forbidden():raise AssertionError('Full library relink on a single photo review')
+        self.cat.relink=forbidden
+        calls=[]
+        original=self.cat.context
+        def counted(c,sha):
+            calls.append(sha);return original(c,sha)
+        self.cat.context=counted
+        result=self.client.put('/api/photo/'+self.sha,headers=OW,json={'revision':1,'boxes':[],'checklist':None})
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertTrue(result.json()['reviewed'])
+        self.assertEqual(result.json()['context']['checklist']['id'],'S1')
+        self.assertEqual(set(calls),{self.sha})
+        self.assertLessEqual(len(calls),2)
+    def test_family_all_read_only_and_sanitized(self):
+        app=make_app(self.base/'data','owner','worker',family_all=True)
+        with TestClient(app) as cli:
+            status=cli.get('/api/status').json()
+            self.assertTrue(status['family_all'])
+            self.assertEqual(status['roots'],[{'id':self.rid,'label':'Birds'}])
+            self.assertEqual(cli.get('/api/folders').status_code,200)
+            self.assertEqual(cli.get('/api/photos',params={'root':self.rid,'folder':'20260701'}).json()['items'][0]['id'],self.sha)
+            photo=cli.get('/api/photo/'+self.sha).json()
+            self.assertNotIn('paths',photo);self.assertNotIn('context',photo);self.assertNotIn('archive_links',photo)
+            self.assertEqual(cli.get('/api/image/'+self.sha).status_code,200)
+            self.assertEqual(cli.get('/api/original/'+self.sha).status_code,403)
+            self.assertEqual(cli.put('/api/photo/'+self.sha,json={'revision':0,'boxes':[]}).status_code,403)
+            self.assertEqual(cli.post('/api/photos/confirm',json={'ids':[]}).status_code,403)
+            self.assertEqual(cli.get('/api/locations').status_code,403)
+        self.assertEqual(self.client.get('/api/photos').json()['items'],[])
     def test_batch_review_with_fresh_completed_result(self):
         self.cat.import_taxonomy(TAX); self.cat.import_ebird(EB)
         body={'ids':[self.sha],'versions':{}}

@@ -26,7 +26,7 @@ class Edit(BaseModel):
     revision:int
     result_version:str|None=None
     boxes:list[Box]=Field(max_length=1000)
-    shared:bool=False
+    shared:bool|None=None
     checklist:str|None=None
 class Queue(BaseModel):
     ids:list[str]=Field(default_factory=list,max_length=500)
@@ -55,7 +55,7 @@ def validated_boxes(boxes):
         x,y,w,h=b.box
         if not all(math.isfinite(v) for v in (x,y,w,h)) or min(x,y,w,h)<0 or w<=0 or h<=0 or x+w>1.00001 or y+h>1.00001:raise HTTPException(400,'無效鳥框')
     return [b.model_dump() for b in boxes]
-def make_app(directory,owner_token,worker_token,allowed_hosts=None):
+def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=False):
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     if allowed_hosts:
         from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -68,6 +68,8 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
         if token and hmac.compare_digest(token.encode(),worker_token.encode()):return 'worker'
         if header:raise HTTPException(401,'驗證失敗')
         return 'guest'
+    def family_view(r):
+        return bool(family_all and r=='guest')
     def require(req,*roles):
         r=role(req)
         if r not in roles:raise HTTPException(403,'僅管理員或辨識工作程式可操作')
@@ -87,7 +89,9 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
     @app.get('/api/status')
     def status(req:Request):
         r=role(req)
-        if r!='owner':return {'role':'guest'}
+        if r!='owner':
+            if family_view(r):return {'role':'guest','family_all':True,'roots':[{'id':x['id'],'label':x['label']} for x in cat.roots()]}
+            return {'role':'guest'}
         with cat.connect() as c:
             counts={r['state']:r['n'] for r in c.execute('SELECT state,count(*) n FROM jobs GROUP BY state')}
         return {'role':r,'roots':cat.roots(),'scan':cat.scan_status,'jobs':counts}
@@ -108,7 +112,9 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
         return {'state':'started'}
     @app.get('/api/folders')
     def folders(req:Request):
-        require(req,'owner');return cat.folders()
+        r=role(req)
+        if r!='owner' and not family_view(r):raise HTTPException(403)
+        return cat.folders()
     @app.post('/api/import/{kind}')
     async def import_csv(kind:str,req:Request):
         require(req,'owner')
@@ -165,11 +171,11 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
         return {'ok':True}
     @app.get('/api/photos')
     def photos(req:Request,root:int|None=None,folder:str='',start:str='',end:str='',location:str='',species:str='',family:str='',genus:str='',match:str='any',min_birds:int=0,unknown:bool=False,unreviewed:bool=False,page:int=0,limit:int=80):
-        owner=role(req)=='owner'
-        if not owner and any((root,folder,location,unreviewed)):raise HTTPException(403)
+        r=role(req);owner=r=='owner';family_access=family_view(r)
+        if not owner and (location or unreviewed or (not family_access and (root or folder))):raise HTTPException(403)
         limit=min(max(limit,1),120);page=max(page,0)
         cond=["EXISTS(SELECT 1 FROM files WHERE photo=p.id AND available=1)"];params=[]
-        if not owner:cond+=['p.shared=1']
+        if not owner and not family_access:cond+=['p.shared=1']
         if root:
             cond+=["EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1 AND f.root=? AND (?='' OR ?='.' OR substr(f.path,1,length(?)+1)=?||'/'))"]
             params += [root,folder,folder,folder,folder]
@@ -212,19 +218,20 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
                     job_state=row['job_state'],result_version=f"{row['revision']}:{row['created']}",
                     reviewable=bool(not row['reviewed'] and row['model'] and row['job_state']=='done'
                                     and not row['blur_suggested'] and bs and all(b.get('code') and not b.get('uncertain') for b in bs)),
-                    blur_suggested=bool(row['blur_suggested']) and not row['reviewed'] and not row['shared'])
+                    blur_suggested=bool(row['blur_suggested']) and not row['reviewed'] and (family_all or not row['shared']))
                 items.append(item)
         return {'items':items,'more':len(rows)>limit}
     @app.get('/api/photo/{sha}')
     def photo(sha:str,req:Request):
-        d=cat.detail(sha,role(req)=='owner')
+        r=role(req)
+        d=cat.detail(sha,r=='owner',family_view(r))
         if not d:raise HTTPException(404)
         return d
     @app.get('/api/image/{sha}')
     def image(sha:str,req:Request,size:int=400):
         r=role(req);size=400 if size<=400 else 1600
         with cat.connect() as c:
-            if not c.execute('SELECT 1 FROM photos p WHERE p.id=? AND (?=1 OR p.shared=1) AND EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1)',(sha,int(r=='owner'))).fetchone():raise HTTPException(404)
+            if not c.execute('SELECT 1 FROM photos p WHERE p.id=? AND (?=1 OR p.shared=1) AND EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1)',(sha,int(r=='owner' or family_view(r)))).fetchone():raise HTTPException(404)
         try:return FileResponse(cat.thumbnail(sha,size),media_type='image/jpeg')
         except (OSError,ValueError):raise HTTPException(404,'圖片離線')
     @app.get('/api/original/{sha}')
@@ -248,10 +255,10 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
                 if not row or b.result_version!=f"{row['revision']}:{row['created']}" or row['state'] in ('pending','running'):
                     raise HTTPException(409,'Photo or recognition result changed; reload first')
             if b.checklist and not c.execute('SELECT 1 FROM checklists WHERE id=?',(b.checklist,)).fetchone():raise HTTPException(400,'找不到鳥單')
-            cur=c.execute('UPDATE photos SET revision=revision+1,shared=?,reviewed=1,checklist=? WHERE id=? AND revision=?',(int(b.shared),b.checklist,sha,b.revision))
+            cur=c.execute('UPDATE photos SET revision=revision+1,shared=COALESCE(?,shared),reviewed=1,checklist=? WHERE id=? AND revision=?',(None if b.shared is None else int(b.shared),b.checklist,sha,b.revision))
             if not cur.rowcount:raise HTTPException(409,'另一台已更新，請重新開啟')
             c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,json.dumps(boxes,ensure_ascii=False),time.time()))
-        if not b.checklist:cat.relink()
+            if not b.checklist:cat.relink_one(c,sha)
         return cat.detail(sha)
     @app.post('/api/photos/confirm')
     def confirm_batch(req:Request,b:ConfirmBatch):
@@ -332,7 +339,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None):
     install_archive_routes(app,cat,require)
     app.state.catalog=cat;return app
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--data',default='data');ap.add_argument('--host',default='127.0.0.1');ap.add_argument('--port',type=int,default=8765);ap.add_argument('--ssl-certfile');ap.add_argument('--ssl-keyfile');ap.add_argument('--allow-host',action='append',default=[],help='LAN URLs allowed Host name or IP, no wildcard');args=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--data',default='data');ap.add_argument('--host',default='127.0.0.1');ap.add_argument('--port',type=int,default=8765);ap.add_argument('--ssl-certfile');ap.add_argument('--ssl-keyfile');ap.add_argument('--allow-host',action='append',default=[],help='LAN URLs allowed Host name or IP, no wildcard');ap.add_argument('--family-all',action='store_true',help='Allow read-only access to all indexed photos on a trusted private LAN');args=ap.parse_args()
     if args.host not in ('127.0.0.1','localhost','::1') and not args.allow_host:ap.error('LAN 模式請以 --allow-host 指定伺服器名稱或 IP（可重複）')
     if any('*' in x for x in args.allow_host):ap.error('不允許萬用 Host')
     directory=Path(args.data);directory.mkdir(parents=True,exist_ok=True);secret=directory/'tokens.json'
@@ -344,5 +351,5 @@ def main():
     print('管理員金鑰：'+tokens['owner']);print('GPU 工作程式金鑰：'+tokens['worker'])
     print('家用 LAN 服務請限制 Windows Firewall 範圍，切勿做 Internet port forwarding。')
     import uvicorn
-    uvicorn.run(make_app(directory,tokens['owner'],tokens['worker'],['localhost','127.0.0.1',*args.allow_host]),host=args.host,port=args.port,ssl_certfile=args.ssl_certfile,ssl_keyfile=args.ssl_keyfile)
+    uvicorn.run(make_app(directory,tokens['owner'],tokens['worker'],['localhost','127.0.0.1',*args.allow_host],family_all=args.family_all),host=args.host,port=args.port,ssl_certfile=args.ssl_certfile,ssl_keyfile=args.ssl_keyfile)
 if __name__=='__main__':main()

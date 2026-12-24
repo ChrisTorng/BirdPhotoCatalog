@@ -1,6 +1,6 @@
 # Bird Photo Catalog
 
-A local-first photo library with English and Traditional Chinese interfaces, independent bird-name language preferences, eBird checklist matching, and optional GPU-assisted bird identification. Keep original photos and one SQLite database on a Windows PC; use a GPU laptop as an inference worker. Family members can browse explicitly shared photos without editing or seeing the original file paths.
+A local-first photo library with English and Traditional Chinese interfaces, independent bird-name language preferences, eBird checklist matching, and optional GPU-assisted bird identification. Keep original photos and one SQLite database on a Windows PC; use a GPU laptop as an inference worker. Family members can browse in read-only mode without editing or seeing original file paths.
 
 ## Server (Windows)
 
@@ -22,7 +22,7 @@ To access the same site from another PC or phone on your home network, use:
 .\.venv\Scripts\python.exe server.py --data D:\BirdPhotoCatalogData --host 0.0.0.0 --allow-host YOUR-PC --allow-host 192.168.1.100
 ```
 
-Replace the host name and IP with the actual values. Allow TCP 8765 only on the intended private subnet in Windows Firewall. Browse to `http://YOUR-PC:8765`. Do not expose this service through internet port forwarding. HTTP does not encrypt photos or tokens; use HTTPS (`--ssl-certfile` / `--ssl-keyfile`) or existing Tailscale over untrusted networks. Family view is read-only and includes only manually shared photos.
+Replace the host name and IP with the actual values. Allow TCP 8765 only on the intended private subnet in Windows Firewall. Browse to `http://YOUR-PC:8765`. Do not expose this service through internet port forwarding. HTTP does not encrypt photos or tokens; use HTTPS (`--ssl-certfile` / `--ssl-keyfile`) or existing Tailscale over untrusted networks. Family view is read-only. Start with `--family-all` only on a trusted private LAN if every device there may browse all indexed photos. Without the flag, only previously shared photos are visible. Original files, administrative controls and private checklist details remain owner-only.
 
 SMB is optional: the server reads its local drive and the GPU worker retrieves jobs through the API. It can also scan authenticated read-only UNC shares using SMB 2/3, when configured.
 

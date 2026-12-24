@@ -169,15 +169,18 @@ class Catalog:
             c.executemany('INSERT INTO observations VALUES(?,?,?,?)',obs.values())
         self.relink()
         return {'checklists':len(checks),'observations':len(obs)}
+    def relink_one(self,c,sha):
+        # Review changes only this photo's effective checklist; avoid scanning
+        # the entire library after each keyboard confirmation.
+        ctx=self.context(c,sha);check=ctx['checklist']
+        c.execute('UPDATE photos SET auto_checklist=? WHERE id=? AND checklist IS NULL',(check['id'] if check else None,sha))
     def relink(self):
-        # Recompute date/time/location joins only after a data change, not for each gallery request.
+        # Global recomputation is reserved for imports, scans and alias changes.
         with self.connect() as c:
             ids=[r[0] for r in c.execute('SELECT id FROM photos WHERE checklist IS NULL')]
         for start in range(0,len(ids),500):
             with self.connect() as c:
-                for sha in ids[start:start+500]:
-                    ctx=self.context(c,sha);check=ctx['checklist']
-                    c.execute('UPDATE photos SET auto_checklist=? WHERE id=? AND checklist IS NULL',(check['id'] if check else None,sha))
+                for sha in ids[start:start+500]:self.relink_one(c,sha)
     def photo_path(self,sha):
         with self.connect() as c:
             files=c.execute('SELECT r.path AS base,f.path,f.size,f.mtime FROM files f JOIN roots r ON f.root=r.id WHERE photo=? AND available=1',(sha,)).fetchall()
@@ -283,10 +286,10 @@ class Catalog:
         elif selected:candidates=self.species_for(c,[selected['id']])
         # No one guessed checklist if several same-day checklists remain ambiguous.
         return {'checklist':selected,'matches':matches,'candidates':candidates,'basis':'folder' if explicit else 'checklist' if selected else 'global'}
-    def detail(self,sha,owner=True):
+    def detail(self,sha,owner=True,family_all=False):
         with self.connect() as c:
             p=c.execute('SELECT * FROM photos WHERE id=?',(sha,)).fetchone()
-            if not p or (not owner and (not p['shared'] or not c.execute('SELECT 1 FROM files WHERE photo=? AND available=1',(sha,)).fetchone())):return None
+            if not p or (not owner and ((not family_all and not p['shared']) or not c.execute('SELECT 1 FROM files WHERE photo=? AND available=1',(sha,)).fetchone())):return None
             r=c.execute('SELECT * FROM results WHERE photo=?',(sha,)).fetchone()
             edit=c.execute('SELECT * FROM edits WHERE photo=?',(sha,)).fetchone()
             boxes=self.align_boxes(c,json.loads(edit['boxes'] if edit else r['boxes'] if r else '[]'))
