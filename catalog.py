@@ -285,6 +285,8 @@ class Catalog:
                 candidates.append(dict(t) if t else {'code':code,'sci':None,'name':next((a['name'] for a in ALIASES.values() if a['code']==code),code)})
         elif selected:candidates=self.species_for(c,[selected['id']])
         # No one guessed checklist if several same-day checklists remain ambiguous.
+        for candidate in candidates:
+            candidate['short']=short_name(candidate.get('code'),candidate.get('name',''))
         return {'checklist':selected,'matches':matches,'candidates':candidates,'basis':'folder' if explicit else 'checklist' if selected else 'global'}
     def detail(self,sha,owner=True,family_all=False):
         with self.connect() as c:
@@ -293,6 +295,18 @@ class Catalog:
             r=c.execute('SELECT * FROM results WHERE photo=?',(sha,)).fetchone()
             edit=c.execute('SELECT * FROM edits WHERE photo=?',(sha,)).fetchone()
             boxes=self.align_boxes(c,json.loads(edit['boxes'] if edit else r['boxes'] if r else '[]'))
+            # Legacy v6 ambiguity suppressed a checklist selection. Restore only
+            # a provisional suggestion for owner review, never a saved edit or
+            # a tiny/blurred/weak detection. No inference or database write.
+            context=self.context(c,sha) if owner else None
+            if owner and r and not edit and not p['reviewed'] and not r['blur_suggested'] and (r['model'] or '').startswith('Detector v6 ') and context['basis']=='checklist':
+                listed={v.get('code') for v in context['candidates'] if v.get('code')}
+                for b in boxes:
+                    if b.get('code') or not b.get('uncertain') or b.get('outside') or not p['width'] or not p['height'] or len(b.get('box',[]))!=4:continue
+                    if min(b['box'][2]*p['width'],b['box'][3]*p['height'])<32:continue
+                    choices=sorted((v for v in b.get('candidates',[]) if v.get('in_checklist') and v.get('code') in listed and isinstance(v.get('score'),(int,float))),key=lambda v:v['score'],reverse=True)
+                    if len(choices)<2 or choices[0]['score']<.20 or choices[0]['score']-choices[1]['score']>=.008 or abs(choices[0]['score']-float(b.get('score') or 0))>1e-6:continue
+                    b.update({k:choices[0][k] for k in ('code','name','sci','english','score','in_checklist','global_rank') if k in choices[0]})
             for b in boxes:
                 t=c.execute('SELECT * FROM taxa WHERE code=?',(b.get('code'),)).fetchone()
                 if t and (not b.get('sci') or t['sci']==b['sci']):b.update(name=t['name'],family=t['family'],genus=t['genus'],english=t['english'] or b.get('english'))
@@ -306,7 +320,7 @@ class Catalog:
                 data['result_version']=f"{p['revision']}:{r['created'] if r else None}"
                 data['blur_suggested']=bool(r['blur_suggested']) if r else False
                 data['paths']=[dict(f) for f in c.execute('SELECT root,path,available FROM files WHERE photo=?',(sha,))]
-                data['context']=self.context(c,sha)
+                data['context']=context
                 data['archive_links']=[]
                 if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_file_links'").fetchone():
                     for a in c.execute('SELECT a.* FROM archive_file_links a JOIN files f ON a.root=f.root AND a.path=f.path AND a.photo=f.photo WHERE f.available=1 AND a.photo=?',(sha,)):

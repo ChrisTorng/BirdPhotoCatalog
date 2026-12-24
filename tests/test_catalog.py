@@ -43,6 +43,20 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([r['code'] for r in ctx['candidates']],['greegr'])
         import_snapshot(self.cat,json.dumps(source))
         with self.cat.connect() as c:self.assertEqual(c.execute('SELECT count(*) FROM observations').fetchone()[0],2)
+    def test_legacy_close_checklist_suggestion_is_read_only(self):
+        self.cat.import_taxonomy(TAX)
+        eb=EB+b'S1,Common Kingfisher,Alcedo atthis,1,L1,Park,25,121,2026-07-01,08:00,60\n'
+        self.cat.import_ebird(eb)
+        boxes=[{'code':None,'score':.53755,'uncertain':True,'box':[.1,.1,.5,.5],'candidates':[{'code':'greegr','sci':'Ardea alba','score':.53755,'in_checklist':True},{'code':'comkin1','sci':'Alcedo atthis','score':.53019,'in_checklist':True}]}]
+        with self.cat.connect() as c:c.execute('INSERT INTO results(photo,model,boxes,created) VALUES(?,?,?,?)',(self.sha,'Detector v6 test',json.dumps(boxes),1))
+        d=self.client.get('/api/photo/'+self.sha,headers=OW).json()
+        self.assertEqual(d['boxes'][0]['code'],'greegr');self.assertTrue(d['boxes'][0]['uncertain'])
+        self.assertIn('short',d['context']['candidates'][0])
+        with self.cat.connect() as c:
+            self.assertEqual(json.loads(c.execute('SELECT boxes FROM results WHERE photo=?',(self.sha,)).fetchone()[0]),boxes)
+            c.execute('UPDATE results SET blur_suggested=1 WHERE photo=?',(self.sha,))
+        self.assertIsNone(self.client.get('/api/photo/'+self.sha,headers=OW).json()['boxes'][0]['code'])
+
     def test_single_checklist_outside_time(self):
         self.cat.import_ebird(EB.replace(b'08:00,60',b'06:00,60').split(b'S2,')[0]);self.assertIsNone(self.cat.detail(self.sha)['context']['checklist'])
     def test_bilingual_taxonomy(self):

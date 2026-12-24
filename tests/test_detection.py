@@ -66,6 +66,22 @@ class DetectionTests(unittest.TestCase):
         self.assertTrue(result['uncertain'])
         self.assertEqual(result['outside']['code'],'bb')
 
+    def test_close_checklist_preselects_but_stays_uncertain(self):
+        from inference import Classifier
+        import numpy as np
+        from types import SimpleNamespace
+        c=Classifier.__new__(Classifier)
+        c.labels=[('Listed','A a','aa'),('Listed second','B b','bb'),('Outside','C c','cc')]
+        c.by_code={'aa':0,'bb':1,'cc':2};c.by_sci={'A a':0,'B b':1,'C c':2}
+        c.matrix=np.array([[.53755],[.53019],[.55626]],dtype=np.float32)
+        c.session=SimpleNamespace(run=lambda *a:[np.ones((1,1),dtype=np.float32)])
+        im=Image.new('RGB',(224,224));context={'candidates':[{'code':'aa'},{'code':'bb'}]}
+        r=c.classify([im],context)[0]
+        self.assertEqual(r['code'],'aa');self.assertTrue(r['uncertain'])
+        self.assertEqual([a['code'] for a in r['candidates']],['cc','aa','bb'])
+        c.matrix[:]=.1
+        self.assertIsNone(c.classify([im],context)[0]['code'])
+
     def test_blurred_raw_candidates_preserved(self):
         from inference import Pipeline
         from types import SimpleNamespace

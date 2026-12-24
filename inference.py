@@ -6,7 +6,7 @@ import numpy as np
 MODEL_REPO='johnlian/WingCLIP-0.3'
 MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
 FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
-MODEL='Detector v6 transparent rankings + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+MODEL='Detector v7 checklist preselection + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
 def download_models(directory):
     # Model files are directly downloaded from the pinned public revision, never committed.
     from huggingface_hub import snapshot_download
@@ -72,10 +72,12 @@ class Classifier:
             item=row(best,s[best],ranks.get(best))
             item.update(candidates=[row(i,s[i],ranks.get(i)) for i in alternatives],
                         outside=outside,uncertain=bool(uncertain or outside or unsupported))
-            # A strong outside alternative calls for review, but never replaces
-            # the checklist preselection. Only genuinely ambiguous/unsupported
-            # matches remain unknown.
-            if uncertain or unsupported:item.update(code=None,name=None,sci=None)
+            # Keep the best supported checklist species selected even if two
+            # listed species are close; uncertainty still requires individual
+            # review. Very weak evidence, no supported candidate, or a global
+            # ambiguity without a preferred list stays unknown.
+            if float(s[best])<.20 or unsupported or (uncertain and not preferred):
+                item.update(code=None,name=None,sci=None)
             out.append(item)
         return out
 
