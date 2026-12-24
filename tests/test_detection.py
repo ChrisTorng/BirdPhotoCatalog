@@ -1,6 +1,6 @@
 import unittest
 from PIL import Image, ImageDraw, ImageFilter
-from inference import combine_detections, suggest_blur
+from inference import combine_detections, suggest_blur, localized_blur, focus_score
 
 class DetectionTests(unittest.TestCase):
     def test_fragment_and_separate_bird(self):
@@ -23,7 +23,24 @@ class DetectionTests(unittest.TestCase):
         d.rectangle((80,80,176,176),fill=75)
         self.assertTrue(suggest_blur([im],im,[([.35,.35,.65,.65],.99)]))
         self.assertFalse(suggest_blur([im],im,[([.0,.0,.25,.25],.99)]))
+        self.assertFalse(suggest_blur([],im,[])) # a uniform undetected center alone is not evidence
+
+    def test_local_subject_blur_with_sharp_background(self):
+        # An off-center soft subject can occupy a local cluster while sharp
+        # background foliage dominates the global/center Laplacian.
+        im=Image.new('L',(1024,1024),128);d=ImageDraw.Draw(im)
+        for x in range(0,1024,12):d.rectangle((x,0,x+5,1023),fill=220)
+        self.assertFalse(localized_blur(im))
+        self.assertFalse(suggest_blur([],im,[]))
+        patch=Image.new('L',(350,350),90);d=ImageDraw.Draw(patch)
+        d.ellipse((20,20,330,330),fill=180);d.rectangle((120,40,250,220),fill=45)
+        im.paste(patch.filter(ImageFilter.GaussianBlur(12)),(440,180))
+        self.assertGreater(focus_score(im.crop((358,358,666,666))),40)
+        self.assertTrue(localized_blur(im))
         self.assertTrue(suggest_blur([],im,[]))
+        # Smooth sky is not enough for this local-cluster criterion.
+        self.assertFalse(localized_blur(Image.new('L',(1024,1024),128)))
+        self.assertFalse(suggest_blur([],Image.new('L',(1024,1024),128),[]))
 
     def test_checklist_priority_and_outside_review(self):
         from inference import Classifier
@@ -45,3 +62,18 @@ class DetectionTests(unittest.TestCase):
         result=classifier.classify([image],context)[0]
         self.assertIsNone(result['code'])
         self.assertEqual(result['outside']['code'],'bb')
+
+    def test_blurred_outside_suggestion_not_shown(self):
+        from inference import Pipeline
+        from types import SimpleNamespace
+        pipe=Pipeline.__new__(Pipeline)
+        pipe.detector=SimpleNamespace(detect=lambda im:[([.3,.3,.7,.7],.99)])
+        pipe.classifier=SimpleNamespace(classify=lambda crops,context:[{
+            'code':None,'name':None,'sci':None,'candidates':[{'code':'listed'},{'code':'other'}],
+            'outside':{'code':'other','gap':.2}}])
+        image=Image.new('L',(512,512),100)
+        result=pipe.run(image,{'candidates':[{'code':'listed'}]})[0]
+        self.assertTrue(pipe.blur_suggested)
+        self.assertIsNone(result['code'])
+        self.assertIsNone(result['outside'])
+        self.assertEqual([c['code'] for c in result['candidates']],['listed'])

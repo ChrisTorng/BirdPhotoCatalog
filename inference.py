@@ -6,7 +6,7 @@ import numpy as np
 MODEL_REPO='johnlian/WingCLIP-0.3'
 MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
 FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
-MODEL='Detector v4 checklist priority + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+MODEL='Detector v5 checklist priority and local focus + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
 def download_models(directory):
     # Model files are directly downloaded from the pinned public revision, never committed.
     from huggingface_hub import snapshot_download
@@ -110,6 +110,35 @@ def focus_score(im):
     lap=4*a[1:-1,1:-1]-a[:-2,1:-1]-a[2:,1:-1]-a[1:-1,:-2]-a[1:-1,2:]
     return float(np.var(lap))
 
+def focus_patch(im):
+    # Fixed-scale local edge energy and contrast. A featureless area alone
+    # (e.g. smooth sky) is not enough to support the local-blur fallback.
+    im=im.convert('L')
+    if min(im.size)<64:return None
+    im.thumbnail((256,256),Image.Resampling.LANCZOS)
+    a=np.asarray(im,dtype=np.float32)
+    lap=4*a[1:-1,1:-1]-a[:-2,1:-1]-a[2:,1:-1]-a[1:-1,:-2]-a[1:-1,2:]
+    grad=float(np.mean(np.diff(a,axis=0)**2)+np.mean(np.diff(a,axis=1)**2))
+    return float(np.var(lap)),float(np.std(a)),grad
+
+def localized_blur(image):
+    # Search a contiguous central area rather than averaging sharp foliage
+    # and a soft subject. Require multiple overlapping patches with real
+    # contrast/edge energy; a lone low-texture patch is insufficient.
+    w,h=image.size
+    xs=(.31,.38,.45,.52,.59,.66,.73)
+    ys=(.3,.4,.5,.6,.7)
+    grid=[[focus_patch(image.crop((int(w*(x-.07)),int(h*(y-.07)),
+                                  int(w*(x+.07)),int(h*(y+.07))))) for x in xs] for y in ys]
+    for y in range(len(ys)-1):
+        for x in range(len(xs)-1):
+            cells=[grid[j][i] for j in (y,y+1) for i in (x,x+1)]
+            if any(v is None for v in cells):continue
+            if max(v[0] for v in cells)>45:continue
+            if sum(lap<28 and contrast>=12 and grad>=3 for lap,contrast,grad in cells)>=3:
+                return True
+    return False
+
 def suggest_blur(crops,image=None,found=None):
     scores=[focus_score(im) for im in crops]
     if scores and all(s is not None and s<12 for s in scores):return True
@@ -122,15 +151,20 @@ def suggest_blur(crops,image=None,found=None):
         if not (x<=.5<=r and y<=.5<=d):return False
     w,h=image.size
     center=image.crop((int(w*.35),int(h*.35),int(w*.65),int(h*.65)))
-    center_score=focus_score(center)
-    if center_score is not None and center_score<40:return True
+    if found:
+        center_score=focus_score(center)
+        if center_score is not None and center_score<40:return True
+    else:
+        center_metrics=focus_patch(center)
+        if center_metrics and center_metrics[0]<40 and center_metrics[1]>=12 and center_metrics[2]>=1:return True
     # For missed detections, inspect a finer central grid instead of counting
     # sharp branches and foliage around the blurred subject as in-focus.
     if not found:
         patches=[image.crop((int(w*x),int(h*y),int(w*(x+.14)),int(h*(y+.14))))
                  for x in (.36,.43,.50) for y in (.36,.43,.50)]
-        local=[v for patch in patches if (v:=focus_score(patch)) is not None]
-        if len(local)>=5 and sum(v<28 for v in local)>=5:return True
+        local=[v for patch in patches if (v:=focus_patch(patch)) is not None]
+        if len(local)>=5 and sum(lap<28 and contrast>=12 and grad>=1 for lap,contrast,grad in local)>=5:return True
+        if localized_blur(image):return True
     return False
 class Detector:
     def __init__(self,device,threshold=.25):
@@ -180,6 +214,13 @@ class Pipeline:
         predictions=self.classifier.classify(crops,context)
         output=[]
         for ((x,y,r,d),s),p in zip(found,predictions):
+            # Blur undermines evidence for an unusual species. Keep the
+            # reviewable unknown box and personal checklist alternatives,
+            # rather than displaying the outside-list hallucination.
+            if self.blur_suggested and p.get('outside') and context.get('candidates'):
+                outside_code=p['outside'].get('code')
+                p['candidates']=[c for c in p.get('candidates',[]) if c.get('code')!=outside_code]
+                p['outside']=None
             # A few distant pixels cannot reliably establish a species; retain real boxes and alternatives.
             if min((r-x)*w,(d-y)*h)<32:p.update(code=None,name=None,sci=None)
             output.append(dict(p,box=[x,y,r-x,d-y],detection=float(s)))
