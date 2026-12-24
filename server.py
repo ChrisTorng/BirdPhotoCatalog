@@ -28,6 +28,7 @@ class Edit(BaseModel):
     boxes:list[Box]=Field(max_length=1000)
     shared:bool|None=None
     checklist:str|None=None
+    brightness:float|None=Field(default=None,ge=.5,le=2.5,allow_inf_nan=False)
 class Queue(BaseModel):
     ids:list[str]=Field(default_factory=list,max_length=500)
     all_pending:bool=False
@@ -198,9 +199,9 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=
             if value:cond += [f"EXISTS(SELECT 1 FROM json_each({source}) b JOIN taxa t ON t.code=json_extract(b.value,'$.code') WHERE t.{key} LIKE ?)"];params += ['%'+value+'%']
         from catalog import short_name
         with cat.connect() as c:
-            rows=c.execute("SELECT p.id,p.captured,p.width,p.height,p.revision,p.reviewed,p.shared,r.model,r.created,r.blur_suggested,j.state AS job_state,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE "+' AND '.join(cond)+' ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id LIMIT ? OFFSET ?',params+[limit+1,page*limit]).fetchall()
+            rows=c.execute("SELECT p.id,p.captured,p.width,p.height,p.revision,p.reviewed,p.shared,p.brightness,COALESCE(p.checklist,p.auto_checklist) AS checklist_id,e.photo IS NOT NULL AS has_edit,r.model,r.created,r.blur_suggested,j.state AS job_state,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE "+' AND '.join(cond)+' ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id LIMIT ? OFFSET ?',params+[limit+1,page*limit]).fetchall()
             # Gallery returns only compact labels, not candidate lists, paths, or checklist details.
-            raw=[json.loads(row['boxes']) for row in rows[:limit]]
+            raw=[cat.review_suggestions(c,row,json.loads(row['boxes']),row['model'],row['blur_suggested'],row['has_edit']) for row in rows[:limit]]
             codes={b['code'] for bs in raw for b in bs if b.get('code')}
             lookup={}
             if codes:
@@ -213,14 +214,15 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=
                     t=lookup.get(b.get('code'));name=b.get('name')
                     if t and (not b.get('sci') or t['sci']==b['sci']):name=t['name']
                     labels.append({'code':b.get('code'),'name':name,'english':(t.get('english') if t else None) or b.get('english'),'uncertain':bool(b.get('uncertain')),'short':short_name(b.get('code'),name or '未辨識')})
-                item={'id':row['id'],'captured':row['captured'],'width':row['width'],'height':row['height'],'boxes':labels}
-                if owner:item.update(reviewed=row['reviewed'],shared=row['shared'],model=row['model'],
+                item={'id':row['id'],'captured':row['captured'],'width':row['width'],'height':row['height'],'boxes':labels,'brightness':row['brightness']}
+                if owner:item.update(checklist_id=row['checklist_id'],reviewed=row['reviewed'],shared=row['shared'],model=row['model'],
                     job_state=row['job_state'],result_version=f"{row['revision']}:{row['created']}",
                     reviewable=bool(not row['reviewed'] and row['model'] and row['job_state']=='done'
                                     and not row['blur_suggested'] and bs and all(b.get('code') and not b.get('uncertain') for b in bs)),
                     blur_suggested=bool(row['blur_suggested']) and not row['reviewed'] and (family_all or not row['shared']))
                 items.append(item)
-        return {'items':items,'more':len(rows)>limit}
+            groups=cat.checklist_groups(c,{row['checklist_id'] for row in rows[:limit] if row['checklist_id']}) if owner else {}
+        return {'items':items,'more':len(rows)>limit,'groups':groups}
     @app.get('/api/photo/{sha}')
     def photo(sha:str,req:Request):
         r=role(req)
@@ -255,7 +257,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=
                 if not row or b.result_version!=f"{row['revision']}:{row['created']}" or row['state'] in ('pending','running'):
                     raise HTTPException(409,'Photo or recognition result changed; reload first')
             if b.checklist and not c.execute('SELECT 1 FROM checklists WHERE id=?',(b.checklist,)).fetchone():raise HTTPException(400,'找不到鳥單')
-            cur=c.execute('UPDATE photos SET revision=revision+1,shared=COALESCE(?,shared),reviewed=1,checklist=? WHERE id=? AND revision=?',(None if b.shared is None else int(b.shared),b.checklist,sha,b.revision))
+            cur=c.execute('UPDATE photos SET revision=revision+1,shared=COALESCE(?,shared),brightness=COALESCE(?,brightness),reviewed=1,checklist=? WHERE id=? AND revision=?',(None if b.shared is None else int(b.shared),b.brightness,b.checklist,sha,b.revision))
             if not cur.rowcount:raise HTTPException(409,'另一台已更新，請重新開啟')
             c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,json.dumps(boxes,ensure_ascii=False),time.time()))
             if not b.checklist:cat.relink_one(c,sha)

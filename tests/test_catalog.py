@@ -51,11 +51,53 @@ class CatalogTests(unittest.TestCase):
         with self.cat.connect() as c:c.execute('INSERT INTO results(photo,model,boxes,created) VALUES(?,?,?,?)',(self.sha,'Detector v6 test',json.dumps(boxes),1))
         d=self.client.get('/api/photo/'+self.sha,headers=OW).json()
         self.assertEqual(d['boxes'][0]['code'],'greegr');self.assertTrue(d['boxes'][0]['uncertain'])
+        gallery=self.client.get('/api/photos',headers=OW).json()
+        self.assertEqual(gallery['items'][0]['boxes'][0]['code'],'greegr')
+        self.assertTrue(gallery['items'][0]['boxes'][0]['uncertain'])
+        self.assertEqual([x['code'] for x in gallery['groups']['S1']['seen']],['greegr'])
         self.assertIn('short',d['context']['candidates'][0])
         with self.cat.connect() as c:
             self.assertEqual(json.loads(c.execute('SELECT boxes FROM results WHERE photo=?',(self.sha,)).fetchone()[0]),boxes)
             c.execute('UPDATE results SET blur_suggested=1 WHERE photo=?',(self.sha,))
         self.assertIsNone(self.client.get('/api/photo/'+self.sha,headers=OW).json()['boxes'][0]['code'])
+
+    def test_brightness_metadata_saved_on_confirm(self):
+        path_before=self.file.read_bytes()
+        self.assertEqual(self.client.get('/api/photo/'+self.sha,headers=OW).json()['brightness'],1.0)
+        self.assertEqual(self.client.put('/api/photo/'+self.sha,headers=OW,json={'revision':0,'boxes':[],'brightness':3}).status_code,422)
+        d=self.client.put('/api/photo/'+self.sha,headers=OW,json={'revision':0,'boxes':[],'brightness':1.65}).json()
+        self.assertEqual(d['brightness'],1.65)
+        self.assertEqual(self.file.read_bytes(),path_before)
+        self.assertEqual(self.client.get('/api/photos',headers=OW).json()['items'][0]['brightness'],1.65)
+        d=self.client.put('/api/photo/'+self.sha,headers=OW,json={'revision':1,'boxes':[]}).json()
+        self.assertEqual(d['brightness'],1.65)
+        app=make_app(self.base/'data','owner','worker',family_all=True)
+        with TestClient(app) as cli:
+            self.assertEqual(cli.get('/api/photo/'+self.sha).json()['brightness'],1.65)
+            self.assertEqual(cli.get('/api/photos').json()['items'][0]['brightness'],1.65)
+            self.assertEqual(cli.get('/api/photos').json()['groups'],{})
+            self.assertNotIn('checklist_id',cli.get('/api/photos').json()['items'][0])
+
+    def test_checklist_group_order_across_pages_and_edits(self):
+        self.cat.import_taxonomy(TAX)
+        self.cat.import_ebird(EB+b'S1,Common Kingfisher,Alcedo atthis,1,L1,Park,25,121,2026-07-01,08:00,60\nS1,Taiwan Blue Magpie,Urocissa caerulea,1,L1,Park,25,121,2026-07-01,08:00,60\n')
+        ids=[self.sha]
+        for name,when,color in [('b','08:16:00','blue'),('c','10:15:00','green')]:
+            f=self.p/(name+'.jpg');im=Image.new('RGB',(200,100),color);ex=im.getexif();ex[36867]='2026:07:01 '+when;im.save(f,exif=ex);ids.append(digest(f))
+        self.cat.scan(self.rid)
+        def b(code):return {'box':[.1,.1,.4,.4],'code':code}
+        with self.cat.connect() as c:
+            for sha,boxes in zip(ids,[[b('comkin1'),b('comkin1')],[b('greegr')],[b('comkin1')]]):
+                c.execute('INSERT INTO results(photo,model,boxes,created) VALUES(?,?,?,?)',(sha,'test',json.dumps(boxes),1))
+        data=self.client.get('/api/photos?limit=1',headers=OW).json();g=data['groups']['S1']
+        self.assertEqual(data['items'][0]['checklist_id'],'S1')
+        self.assertEqual([x['code'] for x in g['seen']],['comkin1','greegr']);self.assertEqual([x['code'] for x in g['missing']],['formag1']);self.assertEqual(g['identified'],2)
+        page2=self.client.get('/api/photos?limit=1&page=1',headers=OW).json();self.assertEqual(page2['groups']['S1'],g)
+        data=self.client.get('/api/photos?limit=1&page=2',headers=OW).json();self.assertEqual(data['items'][0]['checklist_id'],'S2')
+        d=self.client.put('/api/photo/'+ids[0],headers=OW,json={'revision':0,'boxes':[b('formag1')]}).json();self.assertTrue(d['reviewed'])
+        g=self.client.get('/api/photos?limit=1',headers=OW).json()['groups']['S1']
+        self.assertEqual([x['code'] for x in g['seen']],['formag1','greegr']);self.assertEqual([x['code'] for x in g['missing']],['comkin1'])
+        self.assertEqual(g['reviewed'],1)
 
     def test_single_checklist_outside_time(self):
         self.cat.import_ebird(EB.replace(b'08:00,60',b'06:00,60').split(b'S2,')[0]);self.assertIsNone(self.cat.detail(self.sha)['context']['checklist'])

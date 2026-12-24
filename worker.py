@@ -1,4 +1,4 @@
-"""Run on the 3070 (or another GPU PC); connect to a single catalog server."""
+"""Run on a compatible NVIDIA CUDA GPU PC; connect to a single catalog server."""
 import argparse, getpass, hashlib, io, os, threading, time
 import httpx
 from PIL import Image

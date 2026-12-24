@@ -86,6 +86,8 @@ class Catalog:
             if "blur_suggested" not in {r["name"] for r in c.execute("PRAGMA table_info(results)")}:c.execute("ALTER TABLE results ADD COLUMN blur_suggested INTEGER NOT NULL DEFAULT 0")
             if 'auto_checklist' not in {r['name'] for r in c.execute('PRAGMA table_info(photos)')}:c.execute('ALTER TABLE photos ADD COLUMN auto_checklist TEXT')
             c.execute('CREATE INDEX IF NOT EXISTS photos_auto ON photos(auto_checklist)')
+            if 'brightness' not in {r['name'] for r in c.execute('PRAGMA table_info(photos)')}:c.execute('ALTER TABLE photos ADD COLUMN brightness REAL NOT NULL DEFAULT 1.0')
+            c.execute('CREATE INDEX IF NOT EXISTS photos_checklist_order ON photos(COALESCE(checklist,auto_checklist),captured,id)')
             if 'english' not in {r['name'] for r in c.execute('PRAGMA table_info(taxa)')}:c.execute("ALTER TABLE taxa ADD COLUMN english TEXT DEFAULT ''")
     def connect(self):
         db=sqlite3.connect(self.db,timeout=30,factory=ClosingConnection);db.row_factory=sqlite3.Row
@@ -288,6 +290,47 @@ class Catalog:
         for candidate in candidates:
             candidate['short']=short_name(candidate.get('code'),candidate.get('name',''))
         return {'checklist':selected,'matches':matches,'candidates':candidates,'basis':'folder' if explicit else 'checklist' if selected else 'global'}
+    def review_suggestions(self,c,p,boxes,model,blur,has_edit,context=None):
+        # One projection for detail, gallery and checklist summaries. Restore
+        # provisional v6 ambiguity, without changing raw scores or saved edits.
+        if has_edit or p['reviewed'] or blur or not (model or '').startswith('Detector v6 ') or not any(not b.get('code') and b.get('uncertain') for b in boxes):return boxes
+        context=context if context is not None else self.context(c,p['id'])
+        if context['basis']!='checklist':return boxes
+        listed={v.get('code') for v in context['candidates'] if v.get('code')}
+        for b in boxes:
+            if b.get('code') or not b.get('uncertain') or b.get('outside') or not p['width'] or not p['height'] or len(b.get('box',[]))!=4:continue
+            if min(b['box'][2]*p['width'],b['box'][3]*p['height'])<32:continue
+            self.align_boxes(c,[b])
+            choices=sorted((v for v in b.get('candidates',[]) if v.get('in_checklist') and v.get('code') in listed and isinstance(v.get('score'),(int,float))),key=lambda v:v['score'],reverse=True)
+            if len(choices)<2 or choices[0]['score']<.20 or choices[0]['score']-choices[1]['score']>=.008 or abs(choices[0]['score']-float(b.get('score') or 0))>1e-6:continue
+            b.update({k:choices[0][k] for k in ('code','name','sci','english','score','in_checklist','global_rank') if k in choices[0]})
+        return boxes
+    def checklist_groups(self,c,ids):
+        # Only checklists represented on the current page. Summaries count all
+        # available photos in the itinerary, not just this page or a filter.
+        groups={}
+        for cid in ids:
+            cl=c.execute('SELECT id,date,time,duration,location FROM checklists WHERE id=?',(cid,)).fetchone()
+            if not cl:continue
+            species=self.species_for(c,[cid]); listed={}
+            for v in species:
+                if not v.get('code'):continue
+                listed[v['code']]={k:v.get(k) for k in ('code','name','english')}
+                listed[v['code']]['short']=short_name(v['code'],v['name'])
+            seen={};identified=reviewed=total=0
+            rows=c.execute("SELECT p.id,p.captured,p.width,p.height,p.reviewed,r.model,r.blur_suggested,e.photo IS NOT NULL AS has_edit,COALESCE(e.boxes,r.boxes,'[]') AS boxes FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN edits e ON e.photo=p.id WHERE COALESCE(p.checklist,p.auto_checklist)=? AND EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1) ORDER BY p.captured,(SELECT MIN(f.path) FROM files f WHERE f.photo=p.id AND f.available=1),p.id",(cid,))
+            for row in rows:
+                total+=1;reviewed+=int(bool(row['reviewed']));identified+=int(bool(row['has_edit'] or row['model']))
+                boxes=self.review_suggestions(c,row,json.loads(row['boxes']),row['model'],row['blur_suggested'],row['has_edit'])
+                for b in boxes:
+                    code=b.get('code')
+                    if not code or code in seen:continue
+                    if code in listed:seen[code]=listed[code];continue
+                    tax=c.execute('SELECT name,english,sci FROM taxa WHERE code=?',(code,)).fetchone()
+                    name=tax['name'] if tax and (not b.get('sci') or tax['sci']==b['sci']) else b.get('name') or code
+                    seen[code]={'code':code,'name':name,'english':(tax['english'] if tax else None) or b.get('english'),'short':short_name(code,name)}
+            groups[cid]={**dict(cl),'species':list(listed.values()),'seen':list(seen.values()),'missing':[v for k,v in listed.items() if k not in seen],'identified':identified,'reviewed':reviewed,'total':total}
+        return groups
     def detail(self,sha,owner=True,family_all=False):
         with self.connect() as c:
             p=c.execute('SELECT * FROM photos WHERE id=?',(sha,)).fetchone()
@@ -295,18 +338,8 @@ class Catalog:
             r=c.execute('SELECT * FROM results WHERE photo=?',(sha,)).fetchone()
             edit=c.execute('SELECT * FROM edits WHERE photo=?',(sha,)).fetchone()
             boxes=self.align_boxes(c,json.loads(edit['boxes'] if edit else r['boxes'] if r else '[]'))
-            # Legacy v6 ambiguity suppressed a checklist selection. Restore only
-            # a provisional suggestion for owner review, never a saved edit or
-            # a tiny/blurred/weak detection. No inference or database write.
             context=self.context(c,sha) if owner else None
-            if owner and r and not edit and not p['reviewed'] and not r['blur_suggested'] and (r['model'] or '').startswith('Detector v6 ') and context['basis']=='checklist':
-                listed={v.get('code') for v in context['candidates'] if v.get('code')}
-                for b in boxes:
-                    if b.get('code') or not b.get('uncertain') or b.get('outside') or not p['width'] or not p['height'] or len(b.get('box',[]))!=4:continue
-                    if min(b['box'][2]*p['width'],b['box'][3]*p['height'])<32:continue
-                    choices=sorted((v for v in b.get('candidates',[]) if v.get('in_checklist') and v.get('code') in listed and isinstance(v.get('score'),(int,float))),key=lambda v:v['score'],reverse=True)
-                    if len(choices)<2 or choices[0]['score']<.20 or choices[0]['score']-choices[1]['score']>=.008 or abs(choices[0]['score']-float(b.get('score') or 0))>1e-6:continue
-                    b.update({k:choices[0][k] for k in ('code','name','sci','english','score','in_checklist','global_rank') if k in choices[0]})
+            boxes=self.review_suggestions(c,p,boxes,r['model'] if r else None,r['blur_suggested'] if r else False,bool(edit),context)
             for b in boxes:
                 t=c.execute('SELECT * FROM taxa WHERE code=?',(b.get('code'),)).fetchone()
                 if t and (not b.get('sci') or t['sci']==b['sci']):b.update(name=t['name'],family=t['family'],genus=t['genus'],english=t['english'] or b.get('english'))
@@ -331,7 +364,7 @@ class Catalog:
                         data['archive_links'].append({'path':a['path'],'status':a['status'],'checklists':checks})
                 data['job']=dict(j) if (j:=c.execute('SELECT state,attempts,error FROM jobs WHERE photo=?',(sha,)).fetchone()) else None
             else:
-                data={k:data[k] for k in ('id','captured','width','height','boxes')}
+                data={k:data[k] for k in ('id','captured','width','height','boxes','brightness')}
                 data['boxes']=[{k:b[k] for k in ('box','code','name','english','short','family','genus') if k in b} for b in boxes]
             return data
     def folders(self):
