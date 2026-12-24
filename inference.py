@@ -6,7 +6,7 @@ import numpy as np
 MODEL_REPO='johnlian/WingCLIP-0.3'
 MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
 FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
-MODEL='Detector v2 containment + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+MODEL='Detector v3 focal quality + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
 def download_models(directory):
     # Model files are directly downloaded from the pinned public revision, never committed.
     from huggingface_hub import snapshot_download
@@ -104,9 +104,20 @@ def focus_score(im):
     lap=4*a[1:-1,1:-1]-a[:-2,1:-1]-a[2:,1:-1]-a[1:-1,:-2]-a[1:-1,2:]
     return float(np.var(lap))
 
-def suggest_blur(crops):
+def suggest_blur(crops,image=None,found=None):
     scores=[focus_score(im) for im in crops]
-    return bool(scores and all(s is not None and s<12 for s in scores))
+    if scores and all(s is not None and s<12 for s in scores):return True
+    # The padded bird crop can include sharply focused branches behind
+    # an out-of-focus bird. For a single centered subject also measure
+    # the center independently. This is only a review suggestion.
+    if image is None or found is None or len(found)>1:return False
+    if found:
+        (x,y,r,d),_=found[0]
+        if not (x<=.5<=r and y<=.5<=d):return False
+    w,h=image.size
+    center=image.crop((int(w*.35),int(h*.35),int(w*.65),int(h*.65)))
+    center_score=focus_score(center)
+    return center_score is not None and center_score<40
 class Detector:
     def __init__(self,device,threshold=.25):
         import torch
@@ -151,7 +162,7 @@ class Pipeline:
         for (x,y,r,d),score in found:
             pad=.1*max(r-x,d-y)
             crops.append(im.crop((int(max(0,x-pad)*w),int(max(0,y-pad)*h),min(w,math.ceil((r+pad)*w)),min(h,math.ceil((d+pad)*h)))))
-        self.blur_suggested=suggest_blur(crops)
+        self.blur_suggested=suggest_blur(crops,im,found)
         predictions=self.classifier.classify(crops,context)
         output=[]
         for ((x,y,r,d),s),p in zip(found,predictions):
