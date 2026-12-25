@@ -37,6 +37,23 @@ document.addEventListener('DOMContentLoaded',async()=>{
  const restoring=new URLSearchParams(location.search).get('photo')==='a',familyTest=new URLSearchParams(location.search).get('family_test')==='1',trashTest=new URLSearchParams(location.search).get('trash_test')==='1',groupTest=new URLSearchParams(location.search).get('group_test')==='1',manualTest=new URLSearchParams(location.search).get('manual_test')==='1',normalIdTest=new URLSearchParams(location.search).get('normal_id_test')==='1';
  window.confirm=()=>true; // exercise explicitly synthetic actions only
  try{
+ if(new URLSearchParams(location.search).get('scroll_test')==='1'){
+  await ready(()=>q('#grid .card'));q('[data-photo-id="a"]').click();await ready(()=>q('#detail').open&&q('#boxList').querySelectorAll('.boxrow').length===12);
+  const dialog=q('#detail'),panel=q('.detail-info'),mobile=innerWidth<=760||innerHeight<=420;
+  const scroll=mobile?dialog:panel,other=mobile?panel:dialog;
+  expect(getComputedStyle(document.documentElement).overflowY==='hidden','Background scroll must be locked while modal is open');
+  expect(scroll.scrollHeight>scroll.clientHeight+5,'Long list scrolls in the designated region');
+  expect(other.scrollHeight<=other.clientHeight+2,'No nested overflow: '+other.scrollHeight+' vs '+other.clientHeight);
+  const first=scroll.scrollHeight;scroll.scrollTop=first;
+  while(boxes.length>1){let rows=q('#boxList').querySelectorAll('.boxrow');rows[rows.length-1].querySelector('.box-actions button:last-child').click()}
+  await pause();expect(q('#boxList').querySelectorAll('.boxrow').length===1,'Actual remaining box count');
+  expect(q('#detailContext').firstElementChild.textContent.startsWith('1 '),'Visible box count updated');
+  expect(scroll.scrollHeight<first-50,'Removing boxes shrinks scroll range');
+  expect(scroll.scrollTop<=Math.max(0,scroll.scrollHeight-scroll.clientHeight)+1,'Scroll position clamped');
+  if(!mobile){expect(scroll.scrollHeight<=scroll.clientHeight+2,'Short list no longer scrolls');let rect=q('#pictureWrap').getBoundingClientRect();expect(rect.bottom<=dialog.getBoundingClientRect().bottom,'Photo fits within dialog even with wrapped toolbar');expect(Math.abs(rect.width/rect.height-4/3)<.02,'Photo and overlay keep exact aspect ratio')}
+  expect(other.scrollHeight<=other.clientHeight+2,'No nested scrolling after removal');
+  document.body.setAttribute('data-ui-test','passed');return;
+ }
  if(normalIdTest){
   await ready(()=>q('#grid .card'));q('[data-photo-id="a"]').click();await ready(()=>q('#detail').open&&!q('#requeue').disabled);
   q('#requeue').click();await ready(()=>q('#identifyStatus').textContent.includes('Queued'));
@@ -348,6 +365,19 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 @unittest.skipUnless(os.environ.get('BIRD_TEST_BROWSER'),'Set BIRD_TEST_BROWSER to Edge/Chromium to run')
 class BrowserTest(unittest.TestCase):
+    def test_scroll_shrinks(self):
+        server=ThreadingHTTPServer(('127.0.0.1',0),FixtureHandler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            for size in ('1365,768','390,844'):
+                with self.subTest(size=size),tempfile.TemporaryDirectory(prefix='bird-ui-scroll-') as profile:
+                    server.rows=copy.deepcopy(ROWS);server.rows[0]['boxes']=copy.deepcopy(PHOTO['boxes'])*6
+                    server.groups=copy.deepcopy(GROUPS);server.saves=[];server.confirmations=[];server.trashes=[];server.manual_jobs=[];server.normal_jobs=[];server.brightness_saves=[];server.original_requests=[];server.family=False
+                    r=subprocess.run([os.environ['BIRD_TEST_BROWSER'],'--headless=new','--disable-gpu','--disable-extensions','--no-first-run','--no-default-browser-check','--user-data-dir='+profile,'--window-size='+size,'--virtual-time-budget=15000','--dump-dom',f'http://127.0.0.1:{server.server_port}/?scroll_test=1'],capture_output=True,timeout=45)
+                    html=r.stdout.decode('utf-8',errors='replace')
+                    self.assertTrue('data-ui-test="passed"' in html,html.split('data-ui-test="',1)[1].split('"',1)[0] if 'data-ui-test="' in html else r.stderr.decode(errors='replace'))
+        finally:server.shutdown();server.server_close()
+
     def test_gallery_and_detail(self):
         server=ThreadingHTTPServer(('127.0.0.1',0),FixtureHandler)
         t=threading.Thread(target=server.serve_forever,daemon=True)

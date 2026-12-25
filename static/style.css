@@ -111,3 +111,26 @@
 .box-identify-state{font-size:11px}
 .manual-choices{align-items:center}
 .manual-choice-label{font-size:12px}
+
+/* A single scroll owner per detail view. Flex/grid sizing reacts to wrapping
+   of the toolbar and to live removal of boxes, not guessed viewport offsets. */
+html:has(#detail[open]){overflow:hidden}
+#detail[open]{overscroll-behavior:contain}
+#detail .box-heading>strong,#detail .box-heading .box-metrics{white-space:normal;overflow-wrap:anywhere}
+@media(min-width:761px) and (min-height:421px){
+ #detail[open]{display:flex;flex-direction:column;height:calc(100dvh - 20px);overflow:hidden}
+ #detail .dialog-head{flex:0 0 auto;position:static}
+ #detail .detail-grid{flex:1 1 auto;min-height:0;align-items:stretch;overflow:hidden}
+ #detail .picture-panel{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+ #detail .picture-tools,#detail #imageStatus{flex:0 0 auto}
+ #detail .photo-area{flex:1 1 auto;min-height:0;min-width:0;container-type:size;display:grid;place-items:start center;overflow:hidden}
+ #detail #pictureWrap{width:min(100cqw,calc(100cqh * var(--image-ratio,1.333)));height:auto;max-width:100cqw;max-height:100cqh;aspect-ratio:var(--image-ratio,1.333)}
+ #detail .detail-info{min-height:0;max-height:none;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding-right:5px}
+}
+@media(max-width:760px),(max-height:420px){
+ #detail[open]{overflow:auto}
+ #detail .detail-grid{grid-template-columns:1fr}
+ #detail .detail-info{max-height:none;overflow:visible;padding:0}
+ #detail #editControls{position:static}
+ #detail #pictureWrap{max-width:calc(55dvh * var(--image-ratio,1.333));max-height:55dvh}
+}
