@@ -22,6 +22,7 @@ class Box(BaseModel):
     uncertain:bool=False
     in_checklist:bool=False
     global_rank:int|None=None
+    manual_choice:bool=False
 class Edit(BaseModel):
     revision:int
     result_version:str|None=None
@@ -29,6 +30,8 @@ class Edit(BaseModel):
     shared:bool|None=None
     checklist:str|None=None
     brightness:float|None=Field(default=None,ge=.5,le=2.5,allow_inf_nan=False)
+class Brightness(BaseModel):
+    brightness:float=Field(ge=.5,le=2.5,allow_inf_nan=False)
 class Queue(BaseModel):
     ids:list[str]=Field(default_factory=list,max_length=500)
     all_pending:bool=False
@@ -247,19 +250,44 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=
             if path.suffix.lower() not in EXTENSIONS:raise HTTPException(404)
             return FileResponse(path,media_type=mimetypes.guess_type(path.name)[0] or 'application/octet-stream')
         except (OSError,ValueError):raise HTTPException(404)
+    @app.patch('/api/photo/{sha}/brightness')
+    def save_brightness(sha:str,req:Request,b:Brightness):
+        require(req,'owner')
+        with cat.connect() as c:
+            if not c.execute('UPDATE photos SET brightness=? WHERE id=? AND EXISTS(SELECT 1 FROM files f WHERE f.photo=photos.id AND f.available=1)',(b.brightness,sha)).rowcount:raise HTTPException(404)
+        # Independent presentation metadata: no review or recognition version changes.
+        return {'brightness':b.brightness}
+    @app.post('/api/photo/{sha}/identify-boxes')
+    def identify_boxes(sha:str,req:Request,b:Edit):
+        require(req,'owner');boxes=validated_boxes(b.boxes)
+        if not boxes or not any(not box.get('code') for box in boxes):raise HTTPException(400,'Draw an unclassified bird box first')
+        with cat.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            row=c.execute("SELECT p.revision,r.created,j.state FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE p.id=? AND EXISTS(SELECT 1 FROM files f WHERE f.photo=p.id AND f.available=1)",(sha,)).fetchone()
+            if not row:raise HTTPException(404)
+            if b.revision!=row['revision'] or b.result_version!=f"{row['revision']}:{row['created']}" or row['state'] in ('pending','running'):raise HTTPException(409,'Photo or recognition result changed; reload first')
+            if b.checklist and not c.execute('SELECT 1 FROM checklists WHERE id=?',(b.checklist,)).fetchone():raise HTTPException(400,'Unknown checklist')
+            revision=row['revision']+1;payload=json.dumps(cat.align_boxes(c,boxes),ensure_ascii=False)
+            c.execute('UPDATE photos SET revision=?,reviewed=0,checklist=? WHERE id=?',(revision,b.checklist,sha))
+            if not b.checklist:cat.relink_one(c,sha)
+            # Persist the exact user geometry as an unconfirmed draft. Old workers
+            # cannot claim this job; failed jobs retain the draft for retry.
+            c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,payload,time.time()))
+            c.execute("INSERT INTO jobs(photo,state,requested_boxes,request_revision) VALUES(?,'pending',?,?) ON CONFLICT(photo) DO UPDATE SET state='pending',lease=NULL,deadline=NULL,attempts=0,error=NULL,requested_boxes=excluded.requested_boxes,request_revision=excluded.request_revision",(sha,payload,revision))
+        return cat.detail(sha)
     @app.put('/api/photo/{sha}')
     def edit(sha:str,req:Request,b:Edit):
         require(req,'owner');boxes=validated_boxes(b.boxes)
         with cat.connect() as c:
             c.execute('BEGIN IMMEDIATE')
-            if b.result_version is not None:
-                row=c.execute('SELECT p.revision,r.created,j.state FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE p.id=?',(sha,)).fetchone()
-                if not row or b.result_version!=f"{row['revision']}:{row['created']}" or row['state'] in ('pending','running'):
-                    raise HTTPException(409,'Photo or recognition result changed; reload first')
+            row=c.execute('SELECT p.revision,r.created,j.state FROM photos p LEFT JOIN results r ON r.photo=p.id LEFT JOIN jobs j ON j.photo=p.id WHERE p.id=?',(sha,)).fetchone()
+            if not row or row['state'] in ('pending','running') or (b.result_version is not None and b.result_version!=f"{row['revision']}:{row['created']}"):
+                raise HTTPException(409,'Photo or recognition result changed; reload first')
             if b.checklist and not c.execute('SELECT 1 FROM checklists WHERE id=?',(b.checklist,)).fetchone():raise HTTPException(400,'找不到鳥單')
             cur=c.execute('UPDATE photos SET revision=revision+1,shared=COALESCE(?,shared),brightness=COALESCE(?,brightness),reviewed=1,checklist=? WHERE id=? AND revision=?',(None if b.shared is None else int(b.shared),b.brightness,b.checklist,sha,b.revision))
             if not cur.rowcount:raise HTTPException(409,'另一台已更新，請重新開啟')
             c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,json.dumps(boxes,ensure_ascii=False),time.time()))
+            c.execute('UPDATE jobs SET requested_boxes=NULL,request_revision=NULL WHERE photo=?',(sha,))
             if not b.checklist:cat.relink_one(c,sha)
         return cat.detail(sha)
     @app.post('/api/photos/confirm')
@@ -284,6 +312,7 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=
                 # later recognition never overwrites it or changes sharing.
                 c.execute('UPDATE photos SET revision=revision+1,reviewed=1 WHERE id=?',(sha,))
                 c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,row['boxes'],time.time()))
+                c.execute('UPDATE jobs SET requested_boxes=NULL,request_revision=NULL WHERE photo=?',(sha,))
                 confirmed.append(sha)
         return {'confirmed':confirmed,'skipped':skipped}
     @app.post('/api/jobs')
@@ -295,20 +324,26 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=
             else:ids=b.ids
             count=0
             for sha in ids:
-                cur=c.execute("INSERT INTO jobs(photo) SELECT id FROM photos WHERE id=? AND EXISTS(SELECT 1 FROM files WHERE photo=photos.id AND available=1) ON CONFLICT(photo) DO UPDATE SET state='pending',lease=NULL,deadline=NULL,attempts=0,error=NULL WHERE jobs.state IN ('done','failed')",(sha,));count+=cur.rowcount
+                draft=c.execute("SELECT p.revision,e.boxes FROM photos p JOIN edits e ON e.photo=p.id JOIN jobs j ON j.photo=p.id WHERE p.id=? AND p.reviewed=0 AND j.requested_boxes IS NOT NULL AND j.state IN ('done','failed')",(sha,)).fetchone()
+                if draft and not any(not x.get('code') for x in json.loads(draft['boxes'])):continue
+                cur=c.execute("INSERT INTO jobs(photo,requested_boxes,request_revision) SELECT id,?,? FROM photos WHERE id=? AND EXISTS(SELECT 1 FROM files WHERE photo=photos.id AND available=1) ON CONFLICT(photo) DO UPDATE SET state='pending',lease=NULL,deadline=NULL,attempts=0,error=NULL,requested_boxes=excluded.requested_boxes,request_revision=excluded.request_revision WHERE jobs.state IN ('done','failed')",(draft['boxes'] if draft else None,draft['revision'] if draft else None,sha));count+=cur.rowcount
         return {'queued':count}
     @app.post('/api/worker/claim')
-    def claim(req:Request):
+    def claim(req:Request,manual_boxes:bool=False):
         require(req,'worker')
         with cat.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             now=time.time()
             c.execute("UPDATE jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,lease=NULL,error='工作程式中斷或逾時' WHERE state='running' AND deadline<?",(now,))
-            row=c.execute("SELECT photo FROM jobs WHERE state='pending' ORDER BY rowid LIMIT 1").fetchone()
+            row=c.execute("SELECT photo,requested_boxes FROM jobs WHERE state='pending' AND (requested_boxes IS NULL OR ?) ORDER BY rowid LIMIT 1",(int(manual_boxes),)).fetchone()
             if not row:return {'job':None}
             sha=row['photo'];lease=secrets.token_hex(24)
             c.execute("UPDATE jobs SET state='running',lease=?,deadline=?,attempts=attempts+1,error=NULL WHERE photo=?",(lease,now+900,sha))
-            return {'job':sha,'lease':lease,'context':cat.context(c,sha)}
+            out={'job':sha,'lease':lease,'context':cat.context(c,sha)}
+            if row['requested_boxes'] is not None:
+                out['manual_boxes']=json.loads(row['requested_boxes'])
+                out['brightness']=c.execute('SELECT brightness FROM photos WHERE id=?',(sha,)).fetchone()[0]
+            return out
     @app.get('/api/worker/image/{sha}')
     def original(sha:str,req:Request):
         require(req,'worker')
@@ -328,11 +363,20 @@ def make_app(directory,owner_token,worker_token,allowed_hosts=None,*,family_all=
         require(req,'worker');boxes=validated_boxes(b.boxes)
         with cat.connect() as c:
             c.execute('BEGIN IMMEDIATE')
-            if not c.execute("SELECT 1 FROM jobs WHERE photo=? AND state='running' AND lease=? AND deadline>?",(sha,b.lease,time.time())).fetchone():raise HTTPException(409)
+            job=c.execute("SELECT requested_boxes,request_revision FROM jobs WHERE photo=? AND state='running' AND lease=? AND deadline>?",(sha,b.lease,time.time())).fetchone()
+            if not job:raise HTTPException(409)
+            manual=json.loads(job['requested_boxes']) if job['requested_boxes'] is not None else None
+            if manual is not None and not b.error:
+                rev=c.execute('SELECT revision,reviewed FROM photos WHERE id=?',(sha,)).fetchone()
+                if not rev or rev['revision']!=job['request_revision'] or rev['reviewed'] or len(manual)!=len(boxes) or any(a['box']!=z['box'] or (a.get('code') and a['code']!=z.get('code')) for a,z in zip(manual,boxes)):
+                    c.execute("UPDATE jobs SET state='failed',lease=NULL,error='Manual box result did not match the current draft' WHERE photo=?",(sha,))
+                    return {'ok':False}
             if b.error:
                 c.execute("UPDATE jobs SET state='failed',lease=NULL,error=? WHERE photo=?",(b.error[:500],sha))
             else:
-                c.execute('INSERT OR REPLACE INTO results(photo,model,boxes,global_candidates,created,error,blur_suggested) VALUES(?,?,?,?,?,NULL,?)',(sha,b.model,json.dumps(cat.align_boxes(c,boxes),ensure_ascii=False),'[]',time.time(),int(b.blur_suggested)))
+                payload=json.dumps(cat.align_boxes(c,boxes),ensure_ascii=False)
+                c.execute('INSERT OR REPLACE INTO results(photo,model,boxes,global_candidates,created,error,blur_suggested) VALUES(?,?,?,?,?,NULL,?)',(sha,b.model,payload,'[]',time.time(),int(b.blur_suggested)))
+                if manual is not None:c.execute('INSERT OR REPLACE INTO edits VALUES(?,?,?)',(sha,payload,time.time()))
                 c.execute("UPDATE jobs SET state='done',lease=NULL,error=NULL WHERE photo=?",(sha,))
         return {'ok':True}
     from photo_trash import install_trash_routes

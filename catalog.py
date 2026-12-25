@@ -88,6 +88,9 @@ class Catalog:
             c.execute('CREATE INDEX IF NOT EXISTS photos_auto ON photos(auto_checklist)')
             if 'brightness' not in {r['name'] for r in c.execute('PRAGMA table_info(photos)')}:c.execute('ALTER TABLE photos ADD COLUMN brightness REAL NOT NULL DEFAULT 1.0')
             c.execute('CREATE INDEX IF NOT EXISTS photos_checklist_order ON photos(COALESCE(checklist,auto_checklist),captured,id)')
+            jobcols={r['name'] for r in c.execute('PRAGMA table_info(jobs)')}
+            if 'requested_boxes' not in jobcols:c.execute('ALTER TABLE jobs ADD COLUMN requested_boxes TEXT')
+            if 'request_revision' not in jobcols:c.execute('ALTER TABLE jobs ADD COLUMN request_revision INTEGER')
             if 'english' not in {r['name'] for r in c.execute('PRAGMA table_info(taxa)')}:c.execute("ALTER TABLE taxa ADD COLUMN english TEXT DEFAULT ''")
     def connect(self):
         db=sqlite3.connect(self.db,timeout=30,factory=ClosingConnection);db.row_factory=sqlite3.Row
@@ -353,6 +356,9 @@ class Catalog:
                 data['result_version']=f"{p['revision']}:{r['created'] if r else None}"
                 data['blur_suggested']=bool(r['blur_suggested']) if r else False
                 data['paths']=[dict(f) for f in c.execute('SELECT root,path,available FROM files WHERE photo=?',(sha,))]
+                context['checklist_species']={}
+                for cid in {m['id'] for m in context['matches']} | ({context['checklist']['id']} if context['checklist'] else set()):
+                    context['checklist_species'][cid]=[{**{k:v.get(k) for k in ('code','name','english','sci')},'short':short_name(v.get('code'),v.get('name',''))} for v in self.species_for(c,[cid]) if v.get('code')]
                 data['context']=context
                 data['archive_links']=[]
                 if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_file_links'").fetchone():
@@ -362,7 +368,7 @@ class Catalog:
                             r=c.execute('SELECT * FROM archive_checklists WHERE id=?',(cid,)).fetchone()
                             if r:checks.append(dict(r))
                         data['archive_links'].append({'path':a['path'],'status':a['status'],'checklists':checks})
-                data['job']=dict(j) if (j:=c.execute('SELECT state,attempts,error FROM jobs WHERE photo=?',(sha,)).fetchone()) else None
+                data['job']=dict(j) if (j:=c.execute('SELECT state,attempts,error,requested_boxes IS NOT NULL AS manual FROM jobs WHERE photo=?',(sha,)).fetchone()) else None
             else:
                 data={k:data[k] for k in ('id','captured','width','height','boxes','brightness')}
                 data['boxes']=[{k:b[k] for k in ('box','code','name','english','short','family','genus') if k in b} for b in boxes]

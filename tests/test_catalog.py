@@ -78,6 +78,46 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(cli.get('/api/photos').json()['groups'],{})
             self.assertNotIn('checklist_id',cli.get('/api/photos').json()['items'][0])
 
+    def test_brightness_saves_without_review_or_revision_change(self):
+        d=self.client.get('/api/photo/'+self.sha,headers=OW).json();original=self.file.read_bytes()
+        path='/api/photo/'+self.sha+'/brightness'
+        self.assertEqual(self.client.patch(path,json={'brightness':1.77}).status_code,403)
+        self.assertEqual(self.client.patch(path,headers=OW,json={'brightness':2.6}).status_code,422)
+        self.assertEqual(self.client.patch(path,headers=OW,json={'brightness':1.77}).json(),{'brightness':1.77})
+        after=self.client.get('/api/photo/'+self.sha,headers=OW).json()
+        self.assertEqual(after['result_version'],d['result_version']);self.assertFalse(after['reviewed'])
+        self.assertEqual(after['brightness'],1.77);self.assertEqual(self.file.read_bytes(),original)
+        self.assertEqual(self.client.get('/api/photos',headers=OW).json()['items'][0]['brightness'],1.77)
+
+    def test_manual_boxes_queue_exact_geometry_and_retry(self):
+        self.cat.import_taxonomy(TAX);self.cat.import_ebird(EB)
+        detail='/api/photo/'+self.sha;route=detail+'/identify-boxes'
+        d=self.client.get(detail,headers=OW).json();self.assertIn('S1',d['context']['checklist_species'])
+        self.assertEqual(d['context']['checklist_species']['S1'][0]['code'],'greegr')
+        boxes=[{'box':[.1,.1,.4,.5],'code':'greegr','name':'Great Egret','manual_choice':True},{'box':[.42,.2,.4,.6],'uncertain':True}]
+        body={'revision':d['revision'],'result_version':d['result_version'],'boxes':boxes,'checklist':'S1'}
+        self.assertEqual(self.client.post(route,json=body).status_code,403)
+        queued=self.client.post(route,headers=OW,json=body).json()
+        self.assertEqual(queued['job']['state'],'pending');self.assertTrue(queued['job']['manual']);self.assertFalse(queued['reviewed'])
+        self.assertEqual([x['box'] for x in queued['boxes']],[x['box'] for x in boxes]);self.assertEqual(queued['boxes'][0]['code'],'greegr')
+        self.assertEqual(self.client.post(route,headers=OW,json=body).status_code,409)
+        self.assertIsNone(self.client.post('/api/worker/claim',headers=WK).json()['job'])
+        self.assertEqual(self.client.put(detail,headers=OW,json={'revision':queued['revision'],'boxes':boxes}).status_code,409)
+        self.client.patch(detail+'/brightness',headers=OW,json={'brightness':1.77})
+        claim=self.client.post('/api/worker/claim?manual_boxes=true',headers=WK).json();self.assertEqual(claim['job'],self.sha)
+        self.assertEqual(claim['brightness'],1.77);self.assertEqual([x['box'] for x in claim['manual_boxes']],[x['box'] for x in boxes])
+        self.assertEqual(self.client.get(detail,headers=OW).json()['job']['state'],'running')
+        finish='/api/worker/finish/'+self.sha
+        wrong={'lease':claim['lease'],'model':'test','boxes':[{'box':[0,0,.4,.4],'code':'greegr'}]}
+        self.assertEqual(self.client.post(finish,headers=WK,json=wrong).json(),{'ok':False})
+        d=self.client.get(detail,headers=OW).json();self.assertEqual(d['job']['state'],'failed');self.assertEqual(len(d['boxes']),2)
+        queued=self.client.post(route,headers=OW,json={'revision':d['revision'],'result_version':d['result_version'],'boxes':d['boxes'],'checklist':'S1'}).json()
+        claim=self.client.post('/api/worker/claim?manual_boxes=true',headers=WK).json();b=claim['manual_boxes'];b[1].update(code='greegr',score=.64,uncertain=False)
+        self.assertTrue(self.client.post(finish,headers=WK,json={'lease':claim['lease'],'model':'test','boxes':b}).json()['ok'])
+        d=self.client.get(detail,headers=OW).json();self.assertEqual(d['job']['state'],'done');self.assertFalse(d['reviewed']);self.assertEqual([x['box'] for x in d['boxes']],[x['box'] for x in boxes]);self.assertEqual([x['code'] for x in d['boxes']],['greegr','greegr']);self.assertTrue(d['boxes'][0]['manual_choice'])
+        self.assertEqual(d['brightness'],1.77)
+        saved=self.client.put(detail,headers=OW,json={'revision':d['revision'],'result_version':d['result_version'],'boxes':d['boxes'],'checklist':'S1'}).json();self.assertTrue(saved['reviewed'])
+
     def test_checklist_group_order_across_pages_and_edits(self):
         self.cat.import_taxonomy(TAX)
         self.cat.import_ebird(EB+b'S1,Common Kingfisher,Alcedo atthis,1,L1,Park,25,121,2026-07-01,08:00,60\nS1,Taiwan Blue Magpie,Urocissa caerulea,1,L1,Park,25,121,2026-07-01,08:00,60\n')

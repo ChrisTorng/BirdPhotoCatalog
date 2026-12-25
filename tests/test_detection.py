@@ -82,6 +82,22 @@ class DetectionTests(unittest.TestCase):
         c.matrix[:]=.1
         self.assertIsNone(c.classify([im],context)[0]['code'])
 
+    def test_manual_classifier_preserves_exact_boxes_and_user_choice(self):
+        from inference import Pipeline
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        pipe=Pipeline.__new__(Pipeline)
+        pipe.detector=SimpleNamespace(detect=lambda im: self.fail('Detector must not run for manual rectangles'))
+        received=[]
+        def classify(crops,context):
+            received.extend(crops)
+            return [{'code':'listed','name':'Listed','score':.64,'uncertain':False} for _ in crops]
+        pipe.classifier=SimpleNamespace(classify=classify)
+        boxes=[{'box':[.05,.1,.4,.6],'code':'chosen','manual_choice':True},{'box':[.3,.25,.4,.5],'code':None,'detection':None}]
+        with patch('inference.suggest_blur',return_value=False):result=pipe.run_manual(Image.new('RGB',(1000,800),(40,40,40)),{},boxes,1.5)
+        self.assertEqual(len(received),1);self.assertEqual(received[0].size,(400,400));self.assertEqual(received[0].getpixel((0,0)),(60,60,60))
+        self.assertEqual([b['box'] for b in result],[b['box'] for b in boxes]);self.assertEqual(result[0],boxes[0]);self.assertEqual(result[1]['code'],'listed');self.assertIsNone(result[1]['detection'])
+
     def test_blurred_raw_candidates_preserved(self):
         from inference import Pipeline
         from types import SimpleNamespace

@@ -1,12 +1,12 @@
 """Optional GPU worker inference; no photos are uploaded to a model provider."""
 import argparse, io, json, math, os, time
 from pathlib import Path
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageEnhance
 import numpy as np
 MODEL_REPO='johnlian/WingCLIP-0.3'
 MODEL_REV='7bbeae7f1529d33a58f51257e43c511f2dc56afc'
 FILES=['labels.json','text_classifier_fp32.npy','bird_probe.json','onnx/wingclip_visual_fp32.onnx']
-MODEL='Detector v7 checklist preselection + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
+MODEL='Detector v8 manual box classification + WingCLIP-0.3@'+MODEL_REV[:8]+' + torchvision Faster R-CNN ResNet50 FPN v2 COCO'
 def download_models(directory):
     # Model files are directly downloaded from the pinned public revision, never committed.
     from huggingface_hub import snapshot_download
@@ -223,4 +223,20 @@ class Pipeline:
             if self.blur_suggested or min((r-x)*w,(d-y)*h)<32:
                 p.update(code=None,name=None,sci=None,uncertain=True,outside=None)
             output.append(dict(p,box=[x,y,r-x,d-y],detection=float(s)))
+        return output
+
+    def run_manual(self,im,context,boxes,brightness=1.0):
+        # User rectangles are authoritative: do not detect, merge, deduplicate,
+        # expand or reorder them. Recognize only unlabelled boxes.
+        im=ImageOps.exif_transpose(im).convert('RGB');w,h=im.size
+        if brightness!=1.0:im=ImageEnhance.Brightness(im).enhance(float(brightness))
+        pending=[i for i,b in enumerate(boxes) if not b.get('code')];crops=[];dimensions=[]
+        for i in pending:
+            x,y,bw,bh=boxes[i]['box'];left,top=max(0,int(x*w)),max(0,int(y*h));right,bottom=min(w,math.ceil((x+bw)*w)),min(h,math.ceil((y+bh)*h))
+            crop=im.crop((left,top,right,bottom));crops.append(crop);dimensions.append(min(crop.size))
+        self.blur_suggested=bool(crops and suggest_blur(crops))
+        output=[dict(b) for b in boxes]
+        for i,p,dim in zip(pending,self.classifier.classify(crops,context),dimensions):
+            if dim<32 or self.blur_suggested:p.update(code=None,name=None,sci=None,uncertain=True,outside=None)
+            output[i]={**p,'box':list(boxes[i]['box']),'detection':boxes[i].get('detection')}
         return output

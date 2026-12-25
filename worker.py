@@ -12,7 +12,7 @@ def main():
     with httpx.Client(base_url=a.server.rstrip('/'),headers={'Authorization':'Bearer '+token},timeout=120,verify=a.ca or True,trust_env=False) as c:
         while True:
             try:
-                r=c.post('/api/worker/claim');r.raise_for_status();job=r.json()
+                r=c.post('/api/worker/claim',params={'manual_boxes':True});r.raise_for_status();job=r.json()
                 if not job['job']:
                     if a.once:return
                     time.sleep(3);continue
@@ -26,7 +26,7 @@ def main():
                     r=c.get('/api/worker/image/'+sha,headers={'X-Job-Lease':lease});r.raise_for_status()
                     if hashlib.sha256(r.content).hexdigest()!=sha:raise ValueError('照片內容已變更，請重新掃描')
                     with Image.open(io.BytesIO(r.content)) as im:
-                        boxes=pipe.run(im,job['context'])
+                        boxes=pipe.run_manual(im,job['context'],job['manual_boxes'],job.get('brightness',1.0)) if 'manual_boxes' in job else pipe.run(im,job['context'])
                     result={'lease':lease,'model':MODEL,'boxes':boxes,'blur_suggested':pipe.blur_suggested}
                     print(sha[:8],len(boxes),'birds detected',flush=True)
                 except Exception as e:result={'lease':lease,'error':str(e)}
