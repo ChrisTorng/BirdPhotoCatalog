@@ -1,5 +1,9 @@
 # Bird Photo Catalog
 
+![Project preview](docs/project-preview.webp)
+
+Demonstration data. Bird photographs: U.S. Fish and Wildlife Service (public domain), via Wikimedia Commons: [house sparrow 1](https://commons.wikimedia.org/wiki/File:House_sparrow_(53616704931).jpg), [house sparrow 2](https://commons.wikimedia.org/wiki/File:House_sparrow_(53617045114).jpg), [house sparrow 3](https://commons.wikimedia.org/wiki/File:House_sparrow_(53615834727).jpg), [cardinal 1](https://commons.wikimedia.org/wiki/File:Northern_cardinal_(33300622800).jpg), [cardinal 2](https://commons.wikimedia.org/wiki/File:Northern_cardinal_(49984793468).jpg), [mourning dove](https://commons.wikimedia.org/wiki/File:Mourning_Dove_1.jpg).
+
 A local-first photo library with English and Traditional Chinese interfaces, independent bird-name language preferences, eBird checklist matching, and optional GPU-assisted bird identification. Keep original photos and one SQLite database on a Windows PC; use a GPU laptop as an inference worker. Family members can browse in read-only mode without editing or seeing original file paths.
 
 ## Server (Windows)
