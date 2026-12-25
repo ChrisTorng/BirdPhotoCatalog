@@ -9,13 +9,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 STATIC = Path(__file__).resolve().parents[1] / 'static'
 PHOTO = {'id':'a','captured':'2026-06-21 15:25:29','reviewed':0,'shared':0,'model':'fixture','blur_suggested':False,'job_state':'done','reviewable':True,'result_version':'v1','revision':0,'checklist_id':'S1','brightness':1.4,
-         'boxes':[{'code':'blabul1','name':'紅嘴黑鵯','english':'Black Bulbul','short':'紅嘴','sci':'Hypsipetes leucocephalus','box':[.3,.25,.3,.4],'detection':.99,'score':.7,'candidates':[{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','score':.7,'in_checklist':True,'global_rank':2},{'code':'dollarb1','name':'佛法僧','short':'佛法僧','score':.8,'in_checklist':False,'global_rank':1},{'code':'otherbird','name':'Lower outsider','score':.6,'in_checklist':False,'global_rank':3},{'code':'listed2','name':'Listed alternative','score':.5,'in_checklist':True} ]},{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','box':[.72,.15,.15,.2],'candidates':[]} ]}
+         'boxes':[{'code':'blabul1','name':'紅嘴黑鵯','english':'Black Bulbul','short':'紅嘴','sci':'Hypsipetes leucocephalus','box':[.3,.25,.3,.4],'detection':.99,'score':.7,'candidates':[{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','score':.7,'in_checklist':True,'global_rank':2},{'code':'dollarb1','name':'佛法僧','short':'佛法僧','score':.8,'in_checklist':False,'global_rank':1},{'code':'otherbird','name':'Lower outsider','score':.6,'in_checklist':False,'global_rank':3},{'code':'listed2','name':'Listed alternative','score':.5,'in_checklist':True} ]},{'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','box':[.72,.15,.15,.2],'detection':.95,'candidates':[]} ]}
 ROWS = [PHOTO,{**PHOTO,'id':'b','boxes':[],'reviewable':False,'checklist_id':None,'brightness':1.0},{**PHOTO,'id':'c','blur_suggested':True,'boxes':[],'reviewable':False,'checklist_id':'S2','brightness':1.2}]
 RED={'code':'blabul1','name':'紅嘴黑鵯','short':'紅嘴','english':'Black Bulbul'}
 DOVE={'code':'spodov','name':'珠頸斑鳩','short':'珠頸','english':'Spotted Dove'}
@@ -33,9 +34,59 @@ document.addEventListener('DOMContentLoaded',async()=>{
  let waitCount=0;const ready=async(fn)=>{let step=++waitCount;for(let i=0;i<80;i++){if(fn())return;await pause()}throw Error('Timed out step '+step+' (zoom '+document.querySelector('#zoomLevel')?.textContent+' image '+document.querySelector('#imageStatus')?.textContent+' pos '+document.querySelector('#detailPosition')?.textContent+' toast '+document.querySelector('#toast')?.textContent+' busy '+detailBusy+' save '+saveBusy+' current '+current?.id+')')};
  const expect=(v,m)=>{if(!v)throw Error(m)};
  const q=s=>document.querySelector(s);
- const restoring=new URLSearchParams(location.search).get('photo')==='a',familyTest=new URLSearchParams(location.search).get('family_test')==='1',trashTest=new URLSearchParams(location.search).get('trash_test')==='1',groupTest=new URLSearchParams(location.search).get('group_test')==='1';
+ const restoring=new URLSearchParams(location.search).get('photo')==='a',familyTest=new URLSearchParams(location.search).get('family_test')==='1',trashTest=new URLSearchParams(location.search).get('trash_test')==='1',groupTest=new URLSearchParams(location.search).get('group_test')==='1',manualTest=new URLSearchParams(location.search).get('manual_test')==='1',normalIdTest=new URLSearchParams(location.search).get('normal_id_test')==='1';
  window.confirm=()=>true; // exercise explicitly synthetic actions only
  try{
+ if(normalIdTest){
+  await ready(()=>q('#grid .card'));q('[data-photo-id="a"]').click();await ready(()=>q('#detail').open&&!q('#requeue').disabled);
+  q('#requeue').click();await ready(()=>q('#identifyStatus').textContent.includes('Queued'));
+  expect(q('#save').disabled&&q('#requeue').disabled&&!q('#detailNext').disabled,'Ordinary queued job locks editing but navigation remains');
+  document.body.setAttribute('data-ui-test','passed');return;
+ }
+ if(manualTest){
+  await ready(()=>q('#grid .card'));q('[data-photo-id="a"]').click();await ready(()=>q('#detail').open&&!q('#save').disabled);
+  q('#brightness').value='180';q('#brightness').dispatchEvent(new Event('input',{bubbles:true}));expect(!q('#saveBrightness').disabled,'Independent brightness action enabled');
+  q('#saveBrightness').click();expect(q('#saveBrightness').disabled,'Brightness duplicate submission blocked');
+  q('#brightness').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+  await ready(()=>current.id==='b'&&!q('#detailPrev').disabled);
+  expect(q('#brightness').value==='100','Brightness request did not carry to next photo');
+  await ready(()=>q('[data-photo-id="a"] img').style.filter==='brightness(1.8)');
+  expect(!q('[data-photo-id="a"]').classList.contains('reviewed-card'),'Brightness save does not confirm photo');
+  q('#detailPrev').click();await ready(()=>current.id==='a'&&!q('#save').disabled);
+  expect(q('#brightness').value==='180','Returning loads independently saved brightness');
+ q('#brightness').value='185';q('#brightness').dispatchEvent(new Event('input',{bubbles:true}));q('#brightness').dispatchEvent(new Event('change',{bubbles:true}));await ready(()=>q('[data-photo-id="a"] img').style.filter==='brightness(1.85)'&&!brightnessSaving());
+  // Remove two automatic detections and draw two distinct normalized manual boxes.
+  q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'1',bubbles:true}));q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'Delete',bubbles:true}));
+  q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'1',bubbles:true}));q('#detail').dispatchEvent(new KeyboardEvent('keydown',{key:'Delete',bubbles:true}));
+  expect(boxes.length===0,'Automatic boxes removed');
+  q('#zoomFit').click();
+  const drawBox=(x1,y1,x2,y2)=>{q('#draw').click();let over=q('#overlay'),r=over.getBoundingClientRect();over.setPointerCapture=()=>{};
+   over.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:11,clientX:r.left+r.width*x1,clientY:r.top+r.height*y1}));
+   over.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,button:0,pointerId:11,clientX:r.left+r.width*x2,clientY:r.top+r.height*y2}))};
+  drawBox(.1,.15,.35,.45);drawBox(.6,.2,.85,.5);
+  expect(boxes.length===2&&boxes.every(b=>!b.code),'Two Unknown manual boxes');
+  let prior=JSON.stringify(boxes.map(b=>b.box));q('#checklist').value='S2';q('#checklist').dispatchEvent(new Event('change',{bubbles:true}));
+  let manual=q('.boxrow .manual-choices');expect(manual&&manual.textContent.includes('五色')&&manual.textContent.includes('珠頸')&&!manual.textContent.includes('紅嘴'),'Selected checklist species choices');
+  let pick=[...manual.querySelectorAll('.candidate-choice')].find(n=>n.querySelector('a')?.href.endsWith('/species/taibar1'));
+  expect(pick&&!pick.querySelector('small'),'Manual checklist choice has no fabricated score');pick.querySelector('button').click();
+  expect(boxes[0].code==='taibar1'&&boxes[0].manual_choice===true&&boxes[0].score==null&&!boxes[1].code,'Manual code explicitly chosen, other Unknown retained');
+  q('#brightness').value='190';q('#brightness').dispatchEvent(new Event('input',{bubbles:true}));await ready(()=>!originalRequest);let src=q('#bigPicture').src;q('#requeue').click();q('#requeue').click();
+  await ready(()=>q('#identifyStatus').textContent.includes('Queued')&&!identifyBusy);
+  expect(q('#save').disabled&&q('#requeue').disabled&&!q('#detailNext').disabled,'Manual queued job locks edit/save, not navigation');
+  expect([...q('#boxList').querySelectorAll('.box-identify-state')].map(n=>n.textContent).join(',')==='Kept,Queued','Per-box queued status distinguishes kept species');
+  expect(JSON.stringify(boxes.map(b=>b.box))===prior,'Manual queue preserves geometry '+JSON.stringify(boxes.map(b=>b.box))+' vs '+prior);expect(q('#bigPicture').src===src,'Manual queue preserves image');
+  q('#detailNext').click();await ready(()=>current.id==='b'&&!q('#detailPrev').disabled);
+  q('#detailPrev').click();await ready(()=>current.id==='a'&&q('#identifyStatus').textContent.includes('Queued'));
+  expect(q('#requeue').disabled,'Pending manual job restored when navigating back');
+  await fetch('/fixture/job-running');await pollDetailJob(true);
+  expect(q('#identifyStatus').textContent.includes('Identifying')&&q('#boxList').textContent.includes('Identifying'),'Running status updates per box');
+  src=q('#bigPicture').src;await fetch('/fixture/job-done');await pollDetailJob(true);
+  expect(q('#identifyStatus').textContent.includes('Identification complete')&&!q('#save').disabled&&!q('#requeue').disabled,'Completed result unlocks review');
+  expect(JSON.stringify(boxes.map(b=>b.box))===prior&&boxes[0].code==='taibar1'&&boxes[1].code==='spodov','Result retains geometry and manually selected species');
+  expect(q('#bigPicture').src===src&&!current.reviewed,'Result replaces box list without image flash or confirming');
+  q('#requeue').click();expect(q('#editStatus').textContent.includes('No unknown'),'No-op identify with all species known');
+  document.body.setAttribute('data-ui-test','passed');return;
+ }
  if(groupTest){
   await ready(()=>q('#grid .card')&&q('.checklist-group'));
   let headers=[...document.querySelectorAll('.checklist-group')];
@@ -73,7 +124,7 @@ document.addEventListener('DOMContentLoaded',async()=>{
   expect(q('[data-photo-id="a"] img').style.filter==='brightness(1.4)','Guest sees saved brightness');
   expect(q('#settings').hidden&&q('#trashBar').hidden,'Family admin actions hidden');
   q('#grid .card').click();await ready(()=>q('#detail').open&&q('#bigPicture').complete&&q('#bigPicture').naturalWidth);
-  expect(q('#editControls').hidden&&q('#openOriginal').hidden&&!q('#shared')&&q('#detailTrash').closest('#editControls').hidden,'Family no write or original controls');
+  expect(q('#editControls').hidden&&q('#openOriginal').hidden&&!q('#shared')&&q('#detailTrash').closest('#editControls').hidden&&q('#saveBrightness').hidden,'Family no write or original controls');
   q('#zoomIn').click();expect(q('#zoomLevel').textContent==='150%','Family preview zoom');
   document.body.setAttribute('data-ui-test','passed');return;
  }
@@ -202,6 +253,15 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
     def do_GET(self):
         path=urlparse(self.path).path
+        if path=='/fixture/job-running':
+            row=next(r for r in self.server.rows if r['id']=='a')
+            row.update(job_state='running',job={'state':'running','manual':True})
+            return self.send(b'{}','application/json')
+        if path=='/fixture/job-done':
+            row=next(r for r in self.server.rows if r['id']=='a')
+            row['boxes'][1].update(**DOVE,score=.7,uncertain=False)
+            row.update(job_state='done',job={'state':'done','manual':True},result_version='v3')
+            return self.send(b'{}','application/json')
         if path=='/fixture/group-update':
             self.server.groups['S1'].update(identified=2,seen=[DOVE,RED],missing=[BARBET])
             return self.send(b'{}','application/json')
@@ -217,7 +277,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.server.original_requests.append(path)
             return self.send(ORIGINAL,'image/svg+xml')
         if path=='/api/status':
-            data={'role':'guest' if self.server.family else 'owner','family_all':self.server.family,'jobs':{},'scan':{'state':'idle'},'roots':[{'id':1,'label':'Fixture'}]}
+            data={'role':'guest' if self.server.family else 'owner','family_all':self.server.family,'jobs':{state:sum(r.get('job_state')==state for r in self.server.rows) for state in ('pending','running','done','failed')},'scan':{'state':'idle'},'roots':[{'id':1,'label':'Fixture'}]}
         elif path=='/api/folders':
             data=[{'root':1,'folder':'Bird/2026-06-21','count':len(self.server.rows)}]
         elif path=='/api/photos':
@@ -231,7 +291,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             data={}
         return self.send(json.dumps(data).encode(),'application/json')
     def detail(self,row):
-        return {**row,'width':800,'height':600,'context':{'basis':'checklist','candidates':row['boxes']},'archive_links':[{'status':'matched','checklists':[CHECK]}]}
+        checklist=row.get('checklist') or row.get('checklist_id') or 'S1'
+        return {**row,'width':800,'height':600,'context':{'basis':'checklist','checklist':{'id':checklist},'candidates':self.server.groups.get(checklist,{}).get('species',[]),'matches':[{'id':'S1','date':'2026-06-21','time':'06:10:00','location':'Fixture park'},{'id':'S2','date':'2026-06-21','time':'08:15:00','location':'Fixture trail'}],'checklist_species':{key:value['species'] for key,value in self.server.groups.items()}},'archive_links':[{'status':'matched','checklists':[CHECK]}]}
     def read_body(self):
         return json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))))
     def do_PUT(self):
@@ -242,8 +303,28 @@ class FixtureHandler(BaseHTTPRequestHandler):
         row=next(r for r in self.server.rows if r['id']==self.path.rsplit('/',1)[1])
         row.update(reviewed=1,reviewable=False,revision=1,result_version='v2',boxes=body['boxes'],brightness=body.get('brightness',row['brightness']))
         self.send(json.dumps(self.detail(row)).encode(),'application/json')
+    def do_PATCH(self):
+        body=self.read_body()
+        self.server.brightness_saves.append((self.path,body))
+        time.sleep(.05)
+        photo=self.path.split('/')[-2]
+        row=next(r for r in self.server.rows if r['id']==photo)
+        row['brightness']=body['brightness']
+        return self.send(json.dumps({'brightness':row['brightness']}).encode(),'application/json')
     def do_POST(self):
         body=self.read_body()
+        if self.path=='/api/jobs':
+            self.server.normal_jobs.append(body)
+            row=next(r for r in self.server.rows if r['id']==body['ids'][0])
+            row.update(job_state='pending',job={'state':'pending','manual':False})
+            return self.send(b'{"queued":1}','application/json')
+        if self.path.endswith('/identify-boxes'):
+            self.server.manual_jobs.append((self.path,copy.deepcopy(body)))
+            self.server.manual_brightness=next(r for r in self.server.rows if r['id']==self.path.split('/')[-2])['brightness']
+            row=next(r for r in self.server.rows if r['id']==self.path.split('/')[-2])
+            row.update(boxes=body['boxes'],checklist=body['checklist'],job_state='pending',job={'state':'pending','manual':True},revision=1,result_version='v2',reviewed=0,reviewable=False)
+            return self.send(json.dumps(self.detail(row)).encode(),'application/json')
+
         if self.path=='/api/photos/trash':
             self.server.trashes.append(body)
             if len(self.server.trashes)==1:
@@ -272,7 +353,7 @@ class BrowserTest(unittest.TestCase):
         t=threading.Thread(target=server.serve_forever,daemon=True)
         t.start()
         try:
-            for size,query in [('1365,768',''),('390,844',''),('1365,768','?root=1&folder=Bird%2F2026-06-21&page=1&min_birds=1&names=full&photo=a'),('1365,768','?root=1&folder=Bird%2F2026-06-21&family_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&trash_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&group_test=1')]:
+            for size,query in [('1365,768',''),('390,844',''),('1365,768','?root=1&folder=Bird%2F2026-06-21&page=1&min_birds=1&names=full&photo=a'),('1365,768','?root=1&folder=Bird%2F2026-06-21&family_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&trash_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&group_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&manual_test=1'),('390,844','?root=1&folder=Bird%2F2026-06-21&manual_test=1'),('1365,768','?root=1&folder=Bird%2F2026-06-21&normal_id_test=1')]:
                 with self.subTest(size=size,query=query),tempfile.TemporaryDirectory(prefix='bird-ui-') as profile:
                     server.rows=copy.deepcopy(ROWS)
                     if 'group_test=1' in query:server.rows.append({**copy.deepcopy(PHOTO),'id':'d','captured':'2026-06-21 09:00:00'})
@@ -280,9 +361,12 @@ class BrowserTest(unittest.TestCase):
                     server.saves=[]
                     server.confirmations=[]
                     server.trashes=[]
+                    server.manual_jobs=[]
+                    server.normal_jobs=[]
+                    server.brightness_saves=[]
                     server.original_requests=[]
                     server.family='family_test=1' in query
-                    r=subprocess.run([os.environ['BIRD_TEST_BROWSER'],'--headless=new','--disable-gpu','--disable-extensions','--no-first-run','--no-default-browser-check','--user-data-dir='+profile,'--window-size='+size,'--virtual-time-budget=7000','--dump-dom',f'http://127.0.0.1:{server.server_port}/{query}'],capture_output=True,timeout=45)
+                    r=subprocess.run([os.environ['BIRD_TEST_BROWSER'],'--headless=new','--disable-gpu','--disable-extensions','--no-first-run','--no-default-browser-check','--user-data-dir='+profile,'--window-size='+size,'--virtual-time-budget=15000','--dump-dom',f'http://127.0.0.1:{server.server_port}/{query}'],capture_output=True,timeout=45)
                     html=r.stdout.decode('utf-8',errors='replace')
                     self.assertTrue('data-ui-test="passed"' in html, (html.split('data-ui-test="',1)[1].split('"',1)[0] if 'data-ui-test="' in html else (r.stderr.decode(errors='replace') or 'Browser did not emit a DOM')))
                     if not query:
@@ -297,8 +381,24 @@ class BrowserTest(unittest.TestCase):
                         self.assertNotIn('shared',server.saves[0][1])
                         self.assertEqual(server.original_requests,['/api/original/a'])
                     else:
-                        self.assertEqual(server.original_requests,[])
+                        if 'manual_test=1' not in query:self.assertEqual(server.original_requests,[])
                         self.assertEqual(server.saves,[])
+                    if 'manual_test=1' in query:
+                        self.assertEqual(server.brightness_saves,[('/api/photo/a/brightness',{'brightness':1.8}),('/api/photo/a/brightness',{'brightness':1.85}),('/api/photo/a/brightness',{'brightness':1.9})])
+                        self.assertEqual(server.manual_brightness,1.9)
+                        self.assertEqual(len(server.manual_jobs),1)
+                        path,body=server.manual_jobs[0]
+                        self.assertEqual(path,'/api/photo/a/identify-boxes')
+                        self.assertEqual(body['checklist'],'S2')
+                        self.assertEqual(body['revision'],0)
+                        self.assertEqual(body['result_version'],'v1')
+                        self.assertEqual(len(body['boxes']),2)
+                        self.assertEqual(body['boxes'][0]['code'],'taibar1')
+                        self.assertIsNone(body['boxes'][1]['code'])
+                    else:
+                        self.assertEqual(server.manual_jobs,[])
+                        self.assertEqual(server.brightness_saves,[])
+                    self.assertEqual(server.normal_jobs,[{'ids':['a'],'all_pending':False}] if 'normal_id_test=1' in query else [])
                     self.assertEqual(server.trashes,[{'ids':[id],'confirm':'MOVE SELECTED TO TRASH'} for id in ['a','a','b','c']] if 'trash_test=1' in query else [])
         finally:
             server.shutdown()

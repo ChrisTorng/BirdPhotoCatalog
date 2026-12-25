@@ -100,3 +100,14 @@
 .group-species{font-size:12px;overflow-wrap:anywhere}
 .group-missing{color:#6a796d}
 .checklist-group+.card{margin-top:0}
+
+#saveBrightness{padding:2px 5px;font-size:12px}
+#brightnessStatus{font-size:11px;white-space:normal}
+#identifyStatus{margin:4px 0;font-weight:600;font-size:12px}
+#identifyStatus:empty{display:none}
+.identify-state.state-pending,.identify-state.state-running,.box-identify-state{color:#276ca7}
+.identify-state.state-failed{color:#b84938}
+.identify-state.state-done{color:#27664c}
+.box-identify-state{font-size:11px}
+.manual-choices{align-items:center}
+.manual-choice-label{font-size:12px}
